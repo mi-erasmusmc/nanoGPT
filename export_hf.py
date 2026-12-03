@@ -16,6 +16,7 @@ $ python export_hf.py --ckpt=out-toy-seq/ckpt.pt --out=out-toy-seq/hf
 """
 import argparse
 import json
+import math
 import os
 
 import torch
@@ -23,7 +24,7 @@ import torch
 from model import GPT, GPTConfig
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-ap.add_argument('--ckpt', default='out/ckpt.pt', help='nanoGPT checkpoint path')
+ap.add_argument('--ckpt', default='out-seq/ckpt.pt', help='nanoGPT checkpoint path')
 ap.add_argument('--out', required=True, help='output Hugging Face folder')
 ap.add_argument('--tol', type=float, default=1e-3, help='max allowed |logit diff| vs nanoGPT')
 cli = ap.parse_args()
@@ -33,8 +34,9 @@ from transformers import GPT2Config, GPT2LMHeadModel  # noqa: E402
 
 ck = torch.load(ckpt, map_location='cpu', weights_only=False)
 args = dict(ck['model_args'], dropout=0.0)
-meta = ck.get('meta', {})
-sd = {k.removeprefix('_orig_mod.'): v.float() for k, v in ck['model'].items()}
+meta = ck.get('meta') or {}
+sd = {k.removeprefix('module.').removeprefix('_orig_mod.'): v.float() for k, v in ck['model'].items()
+      if not k.endswith('.attn.bias')}
 C, L, T, V = args['n_embd'], args['n_layer'], args['block_size'], args['vocab_size']
 
 hf_sd = {'transformer.wte.weight': sd['transformer.wte.weight'],
@@ -66,7 +68,7 @@ hf.tie_weights()
 hf.eval()
 
 ref = GPT(GPTConfig(**args))
-ref.load_state_dict({k: v for k, v in sd.items()})
+ref.load_state_dict(sd)
 ref.eval()
 torch.manual_seed(0)
 worst = 0.0
@@ -76,7 +78,11 @@ with torch.no_grad():
         # passing (ignored) targets makes nanoGPT return logits for every position
         a = ref(ids, torch.full_like(ids, -1), reduction='sum')[0]
         h = hf(ids).logits
-        worst = max(worst, (a - h).abs().max().item())
+        if not (torch.isfinite(a).all() and torch.isfinite(h).all()):
+            raise SystemExit("logit check failed: non-finite logits; not saving")
+        d = (a - h).abs().max().item()
+        if math.isnan(d) or d > worst:
+            worst = d
 print(f"max |logit diff| nanoGPT vs GPT-2 (float32, random ids): {worst:.2e}")
 if not worst <= tol:
     raise SystemExit(f"logit check failed (tol {tol}); not saving")

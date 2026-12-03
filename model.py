@@ -17,10 +17,20 @@ from torch.nn import functional as F
 
 try:  # FlexAttention (PyTorch >= 2.5): attention restricted to each packed sequence
     from torch.nn.attention.flex_attention import flex_attention, create_block_mask
-    # eager flex_attention is slow and memory hungry; compile it (lazily, on first call)
-    _flex_compiled = torch.compile(flex_attention, dynamic=False)
+    _block_mask_kw = dict(_compile=True) if '_compile' in inspect.signature(create_block_mask).parameters else {}
 except ImportError:
-    flex_attention = create_block_mask = _flex_compiled = None
+    flex_attention = create_block_mask = None
+    _block_mask_kw = {}
+_flex_compiled = None
+
+def _get_flex_attention():
+    global _flex_compiled
+    if torch.compiler.is_compiling():
+        return flex_attention
+    if _flex_compiled is None:
+        # eager flex_attention is slow and memory hungry; compile lazily on first CUDA call
+        _flex_compiled = torch.compile(flex_attention, dynamic=False)
+    return _flex_compiled
 
 def document_block_mask(doc_ids):
     """
@@ -36,8 +46,7 @@ def document_block_mask(doc_ids):
     assert create_block_mask is not None, "packing needs FlexAttention (PyTorch >= 2.5)"
     def mask_mod(b, h, q, kv):
         return (doc_ids[b, q] == doc_ids[b, kv]) & (q >= kv)
-    kw = dict(_compile=True) if '_compile' in inspect.signature(create_block_mask).parameters else {}
-    return create_block_mask(mask_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=doc_ids.device, **kw)
+    return create_block_mask(mask_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=doc_ids.device, **_block_mask_kw)
 
 class LayerNorm(nn.Module):
     """ LayerNorm but with an optional bias. PyTorch doesn't support simply bias=False """
@@ -88,8 +97,7 @@ class CausalSelfAttention(nn.Module):
                 y = F.scaled_dot_product_attention(q, k, v, attn_mask=block_mask, dropout_p=self.dropout if self.training else 0)
             else:
                 # packed rows on CUDA: causal attention within each sequence only (no attention dropout)
-                flex = flex_attention if torch.compiler.is_compiling() else _flex_compiled
-                y = flex(q, k, v, block_mask=block_mask)
+                y = _get_flex_attention()(q, k, v, block_mask=block_mask)
         elif self.flash:
             # efficient attention using Flash Attention CUDA kernels
             y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=self.dropout if self.training else 0, is_causal=True)
@@ -379,6 +387,7 @@ class GPT(nn.Module):
         (p0 == 0) or one new token per row (t == 1). Returns last-position logits (b, vocab).
         """
         b, t = idx.shape
+        assert not self.training, "call model.eval() before cached generation"
         assert p0 == 0 or t == 1
         tr = self.transformer
         x = tr.wte(idx) + tr.wpe.weight[p0:p0 + t]
@@ -403,7 +412,7 @@ class GPT(nn.Module):
         position, where generate() re-runs the whole sequence. Same distribution as generate().
         idx: (b, t0) prompts of equal length, e.g. a column of BOS tokens.
         eos_id: a row stops after sampling this token (kept in the output).
-        lengths: optional (b,) total length of each row (prompt included), e.g. to benchmark.
+        lengths: optional (b,) total length of each row (prompt included).
         Returns a list of b 1-D LongTensors (CPU): prompt + sampled tokens.
         The last sampled token is never fed back in, so a row can be block_size + 1 long.
         Call model.eval() first; runs in the model's dtype.
@@ -413,10 +422,11 @@ class GPT(nn.Module):
         many rare tokens are generated over many steps.
         """
         assert temperature > 0
+        assert top_k is None or top_k > 0
         cfg = self.config
         b, t0 = idx.shape
         T = min(t0 + max_new_tokens, cfg.block_size + 1)  # longest output row
-        assert t0 <= cfg.block_size and T > t0
+        assert 1 <= t0 <= cfg.block_size and T > t0
         H, C = cfg.n_head, cfg.n_embd
         dtype = next(self.parameters()).dtype
         cache = torch.empty(cfg.n_layer, 2, b, H, max(T - 1, t0), C // H, device=idx.device, dtype=dtype)
@@ -424,7 +434,9 @@ class GPT(nn.Module):
         out[:, :t0] = idx
         stop = torch.full((b,), T, dtype=torch.long, device=idx.device)  # row length limit
         if lengths is not None:
-            stop = torch.clamp(torch.as_tensor(lengths, device=idx.device), t0 + 1, T)
+            ls = torch.as_tensor(lengths, device=idx.device)
+            assert ls.shape == (b,), f"lengths must have shape ({b},), got {tuple(ls.shape)}"
+            stop = torch.clamp(ls, t0 + 1, T)
         rows = torch.arange(b, device=idx.device)     # output row of each live cache row
         alive = torch.ones(b, dtype=torch.bool, device=idx.device)
         logits = self._forward_cached(idx, 0, cache)

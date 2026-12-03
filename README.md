@@ -11,7 +11,6 @@ with a document attention mask, token-weighted loss, a batched KV-cache sampler,
 to Hugging Face for sampling with vLLM. See [SEQUENCES.md](SEQUENCES.md). The original
 nanoGPT files work as before.
 
-
 ---
 
 **Update Nov 2025** nanoGPT has a new and improved cousin called [nanochat](https://github.com/karpathy/nanochat). It is very likely you meant to use/find nanochat instead. nanoGPT (this repo) is now very old and deprecated but I will leave it up for posterity.

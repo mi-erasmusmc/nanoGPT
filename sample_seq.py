@@ -30,13 +30,16 @@ split_name = 'samples'
 exec(open('configurator.py').read())
 # -----------------------------------------------------------------------------
 
+assert num_samples > 0 and batch_size >= 0 and max_new_tokens >= 0 and top_k >= 0 and temperature > 0
 torch.manual_seed(seed)
 ck = torch.load(os.path.join(out_dir, 'ckpt.pt'), map_location='cpu', weights_only=False)
-meta = ck.get('meta', {})
+meta = ck.get('meta') or {}
 bos, eos = meta.get('bos_id'), meta.get('eos_id')
 assert bos is not None, "the dataset's meta.pkl needs bos_id"
 model = GPT(GPTConfig(**dict(ck['model_args'], dropout=0.0)))
-model.load_state_dict({k.removeprefix('_orig_mod.'): v for k, v in ck['model'].items()})
+sd = {k.removeprefix('module.').removeprefix('_orig_mod.'): v for k, v in ck['model'].items()
+      if not k.endswith('.attn.bias')}
+model.load_state_dict(sd)
 ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
 model.to(device=device, dtype=ptdtype).eval()
 max_new = max_new_tokens or model.config.block_size
@@ -46,9 +49,10 @@ if not batch_size:
         c = model.config
         elem = torch.finfo(ptdtype).bits // 8
         kv_per_seq = c.n_layer * 2 * min(max_new, c.block_size) * c.n_embd * elem
-        per_seq = kv_per_seq + 24 * c.vocab_size  # KV cache + float64 logits/softmax workspace
-        batch_size = max(1, min(4096, int(0.8 * torch.cuda.mem_get_info(device)[0] / per_seq)))
-        print(f"batch_size {batch_size} ({kv_per_seq / 2**20:.0f} MiB of KV cache per sequence)")
+        topk_ws = 16 * min(top_k, c.vocab_size) if top_k else 0
+        per_seq = kv_per_seq + 24 * c.vocab_size + topk_ws  # KV cache + float64 logits/softmax/topk workspace
+        batch_size = max(1, min(num_samples, 4096, int(0.8 * torch.cuda.mem_get_info(device)[0] / per_seq)))
+        print(f"batch_size {batch_size} ({kv_per_seq / 2**20:.1f} MiB of KV cache per sequence)")
     else:
         batch_size = max(1, min(num_samples, 32))
 
@@ -62,7 +66,7 @@ for i in range(0, num_samples, batch_size):
     print(f"{len(seqs):,}/{num_samples:,} sequences, {1000 * el / len(seqs):.1f} ms/sequence")
 
 lens = np.array([len(s) for s in seqs])
-ended = np.mean([eos is not None and s[-1] == eos for s in seqs]) if len(seqs) else float('nan')
+ended = np.mean([s[-1] == eos for s in seqs]) if (eos is not None and len(seqs)) else float('nan')
 dtype_out = write_split(out_dir, split_name, seqs, model.config.vocab_size)
 save_meta(out_dir, {**meta, 'vocab_size': model.config.vocab_size, 'dtype': np.dtype(dtype_out).name})
 mean_len = lens.mean() if len(lens) else 0.0

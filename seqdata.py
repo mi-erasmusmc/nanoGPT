@@ -31,11 +31,19 @@ def save_meta(data_dir, meta):
 
 
 def write_split(data_dir, split, seqs, vocab_size):
-    """Write a list of 1-D integer arrays as {split}.bin and {split}_offsets.npy."""
+    """Write an iterable of 1-D integer arrays as {split}.bin and {split}_offsets.npy."""
     assert vocab_size > 0, f"vocab_size must be positive, got {vocab_size}"
     dtype = np.uint16 if vocab_size <= 2**16 else np.uint32
-    lengths = np.array([len(s) for s in seqs], dtype=np.int64)
-    offsets = np.zeros(len(seqs) + 1, dtype=np.int64)
+    arrays = []
+    for s in seqs:
+        a = np.asarray(s)
+        if a.ndim != 1:
+            raise ValueError(f"expected 1-D token sequence, got shape {a.shape}")
+        if len(a) and (int(a.min()) < 0 or int(a.max()) >= vocab_size):
+            raise ValueError(f"token id out of range [0, {vocab_size - 1}]")
+        arrays.append(a)
+    lengths = np.array([len(a) for a in arrays], dtype=np.int64)
+    offsets = np.zeros(len(arrays) + 1, dtype=np.int64)
     np.cumsum(lengths, out=offsets[1:])
     bin_path = os.path.join(data_dir, f'{split}.bin')
     total = int(offsets[-1])
@@ -43,13 +51,9 @@ def write_split(data_dir, split, seqs, vocab_size):
         open(bin_path, 'wb').close()
     else:
         arr = np.memmap(bin_path, dtype=dtype, mode='w+', shape=(total,))
-        for s, o in zip(seqs, offsets[:-1]):
-            if len(s) == 0:
-                continue
-            a = np.asarray(s)
-            if int(a.min()) < 0 or int(a.max()) >= vocab_size:
-                raise ValueError(f"token id out of range [0, {vocab_size - 1}]")
-            arr[o:o + len(a)] = a
+        for a, o in zip(arrays, offsets[:-1]):
+            if len(a):
+                arr[o:o + len(a)] = a
         arr.flush()
     np.save(os.path.join(data_dir, f'{split}_offsets.npy'), offsets)
     return dtype
@@ -69,18 +73,33 @@ class Sequences:
     @property
     def tokens(self):
         if self._tokens is None:
-            if int(self.offsets[-1]) == 0:
+            total = int(self.offsets[-1])
+            if total == 0:
                 self._tokens = np.empty(0, dtype=self.dtype)
             else:
                 self._tokens = np.memmap(self.path, dtype=self.dtype, mode='r')
+                assert len(self._tokens) == total, (
+                    f"{self.path}: expected {total} {self.dtype} tokens, found {len(self._tokens)}"
+                )
         return self._tokens
 
     def __len__(self):
         return len(self.lengths)
 
-    def get(self, i, max_len):
-        o = self.offsets[i]
-        return np.asarray(self.tokens[o:o + min(self.lengths[i], max_len)], dtype=np.int64)
+    def get(self, i, max_len=None):
+        n = len(self.lengths)
+        if i < 0:
+            i += n
+        if not 0 <= i < n:
+            raise IndexError(i)
+        o = int(self.offsets[i])
+        L = int(self.lengths[i])
+        if max_len is not None:
+            L = min(L, max_len)
+        return np.asarray(self.tokens[o:o + L], dtype=np.int64)
+
+    def __getitem__(self, i):
+        return self.get(i)
 
 
 # ---------------------------------------------------------------------------------------
@@ -88,7 +107,7 @@ class Sequences:
 
 def n_targets(lengths, block_size):
     """Next-token targets each sequence contributes (after cutting to block_size + 1)."""
-    return np.maximum(0, np.minimum(lengths, block_size + 1) - 1)
+    return np.maximum(1, np.minimum(lengths, block_size + 1)) - 1
 
 
 def plan_pack(lengths, batch_size, block_size, rng, pool=4096, shuffle=True):

@@ -17,6 +17,7 @@ virtual environment is easiest.
 """
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -37,8 +38,12 @@ ap.add_argument('--chunk', type=int, default=20000, help='sequences per generate
 ap.add_argument('--check', type=int, default=0, help='compare log-probs with transformers on this many samples')
 ap.add_argument('--split_name', default='samples', help='output split name (samples.bin / samples_offsets.npy)')
 args = ap.parse_args()
+if args.num_samples < 0 or args.check < 0 or args.max_new_tokens < 0 or args.top_k < 0 or args.chunk <= 0:
+    raise SystemExit('num_samples/check/max_new_tokens/top_k must be >= 0 and chunk must be > 0')
 if args.num_samples > 0 and not args.out_dir:
     raise SystemExit('--out_dir is required')
+if args.num_samples == 0 and args.check == 0:
+    raise SystemExit(0)
 
 # exact float32 attention (see above); the FlashInfer sampler needs nvcc to JIT-compile
 if args.dtype == 'float32':
@@ -62,7 +67,8 @@ def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 t = time.time()
-llm = LLM(model=args.model, skip_tokenizer_init=True, dtype=args.dtype, max_model_len=1 + max_new,
+check_pad = 1 if (args.check > 0 and max_new < T) else 0
+llm = LLM(model=args.model, skip_tokenizer_init=True, dtype=args.dtype, max_model_len=1 + max_new + check_pad,
           gpu_memory_utilization=args.gpu_mem, max_num_seqs=args.max_num_seqs, seed=args.seed,
           enable_prefix_caching=False, generation_config='vllm')
 log(f"vLLM ready in {time.time() - t:.0f}s ({args.dtype})")
@@ -76,19 +82,27 @@ def sampling(**kw):
         p['top_k'] = args.top_k
     return SamplingParams(**{**p, **kw})
 
+def extract_seq(out):
+    toks = list(out.token_ids)
+    if out.finish_reason == 'stop' and eos is not None and (not toks or toks[-1] != eos):
+        toks.append(eos)
+    return [bos] + toks
+
 if args.check:
     import torch
     from transformers import GPT2LMHeadModel
     gen = llm.generate([prompt] * args.check, sampling(), use_tqdm=False)
-    seqs = [([bos] + list(o.outputs[0].token_ids))[:max_new] for o in gen]
+    seqs = [extract_seq(o.outputs[0])[:min(T, max_new + check_pad)] for o in gen]
     res = llm.generate([{'prompt_token_ids': s} for s in seqs],
                        SamplingParams(max_tokens=1, prompt_logprobs=0, detokenize=False), use_tqdm=False)
-    ref = GPT2LMHeadModel.from_pretrained(args.model, dtype=torch.float32).eval()
+    ref = GPT2LMHeadModel.from_pretrained(args.model).float().eval()
     diffs = []
     with torch.no_grad():
         for s, r in zip(seqs, res):
             lp = torch.log_softmax(ref(torch.tensor([s])).logits[0].float(), -1)
             diffs += [abs(r.prompt_logprobs[t][s[t]].logprob - lp[t - 1, s[t]].item()) for t in range(1, len(s))]
+    if any(not math.isfinite(d) for d in diffs):
+        raise SystemExit(f"check failed ({args.dtype}): non-finite log-probability difference")
     diffs.sort()
     if diffs:
         log(f"check ({args.dtype}, {len(seqs)} sequences, {len(diffs):,} tokens): |log-prob difference| "
@@ -98,20 +112,18 @@ if args.check:
 
 if args.num_samples > 0:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from seqdata import write_split, save_meta
+    from seqdata import write_split, load_meta, save_meta
     seqs, t0 = [], time.time()
     for c in range(0, args.num_samples, args.chunk):
         m = min(args.chunk, args.num_samples - c)
         for o in llm.generate([prompt] * m, sampling(), use_tqdm=False):
-            s = [bos] + list(o.outputs[0].token_ids)
-            if o.outputs[0].finish_reason == 'stop' and eos is not None and s[-1] != eos:
-                s.append(eos)
-            seqs.append(np.array(s))
+            seqs.append(np.array(extract_seq(o.outputs[0])))
         el = time.time() - t0
         log(f"{len(seqs):,}/{args.num_samples:,} sequences, {1000 * el / len(seqs):.2f} ms/sequence")
     os.makedirs(args.out_dir, exist_ok=True)
     dtype_out = write_split(args.out_dir, args.split_name, seqs, meta['vocab_size'])
-    out_meta = dict(vocab_size=meta['vocab_size'], dtype=np.dtype(dtype_out).name)
+    out_meta = load_meta(args.out_dir) if os.path.exists(os.path.join(args.out_dir, 'meta.pkl')) else {}
+    out_meta.update(vocab_size=meta['vocab_size'], dtype=np.dtype(dtype_out).name)
     for k in ('bos_id', 'eos_id', 'pad_id'):
         if meta.get(k) is not None:
             out_meta[k] = meta[k]

@@ -12,6 +12,7 @@ The model and optimizer are nanoGPT's; the additions are about not wasting compu
 | `sample_seq.py` | sample many sequences with `generate_fast()` |
 | `export_hf.py` | checkpoint → Hugging Face GPT-2 folder, with a logit check |
 | `sample_vllm.py` | sample with vLLM from that folder (fastest) |
+| `config/train_toy_seq.py` | small training config for `data/toy_seq` |
 | `data/toy_seq/prepare.py` | a synthetic dataset to try everything on |
 | `data/jsonl_seq/prepare.py` | convert your own token-id lists (JSONL) |
 | `tests/test_seq.py` | correctness checks |
@@ -41,17 +42,24 @@ tokens below 3e-8, which biases the rare tail when millions of tokens are genera
 
 ## Usage
 
+Requires PyTorch ≥ 2.5 for CUDA packing (FlexAttention). `export_hf.py` needs `transformers`;
+`sample_vllm.py` needs `vllm` (easiest in a separate virtual environment since vLLM pins its own PyTorch).
+
 ```
 python data/toy_seq/prepare.py                       # or data/jsonl_seq/prepare.py for your data
 python tests/test_seq.py                             # correctness checks (GPU)
 python train_seq.py config/train_toy_seq.py          # train (packed + compiled)
+
+# Option A: sample directly in PyTorch
 python sample_seq.py --out_dir=out-toy-seq --num_samples=10000
+
+# Option B: export to Hugging Face and sample with vLLM (fastest)
 python export_hf.py --ckpt=out-toy-seq/ckpt.pt --out=out-toy-seq/hf
-python sample_vllm.py --model=out-toy-seq/hf --out_dir=out-toy-seq --num_samples=100000  # vllm venv
+python sample_vllm.py --model=out-toy-seq/hf --out_dir=out-toy-seq --num_samples=100000 --split_name=samples_vllm
 ```
 
-Your data: one JSON object per line with a list of token ids starting with BOS and ending
-with EOS, then
+Your data: one JSON object per line with a token-id list starting with BOS and ending with EOS,
+e.g. `{"tokens": [2, 517, 88, 3]}` (override the field name with `--key`), then
 `python data/jsonl_seq/prepare.py --train=train.jsonl --val=val.jsonl --out=data/mine --bos_id=2 --eos_id=3`
 and `--dataset=mine`.
 
@@ -64,7 +72,7 @@ Notes:
 - On CUDA, attention-probability dropout is not applied (FlexAttention has none);
   residual and embedding dropout are.
 - Samples are written in the dataset format (including `meta.pkl`); read them with
-  `seqdata.Sequences(out_dir, 'samples')`.
+  `seqs = seqdata.Sequences(out_dir, 'samples'); seqs[0]`.
 
 ## Measured speed
 
@@ -78,7 +86,7 @@ bfloat16 training (~64 sequences per optimizer step):
 | packed | 341k | 3.1× |
 | packed + `torch.compile` | 432k | 3.9× |
 
-| sampling (forced lengths, mean ~725) | ms / sequence | vs `generate()` |
+| sampling (mean ~725 tokens/seq) | ms / sequence | vs `generate()` |
 |---|---:|---:|
 | `model.generate()`, one at a time, float32 | 1,459 | 1× |
 | `generate_fast()`, float32 | 41 | 36× |
@@ -88,5 +96,5 @@ bfloat16 training (~64 sequences per optimizer step):
 
 Accuracy: the Hugging Face export gives logits identical to the nanoGPT model (max
 difference 0 on random inputs); vLLM float32 log-probabilities differ from it by at most
-1.2e-5 (`--check`). Samples from `generate_fast()` and vLLM agree (same model, 2,048 vs 4,096
+1.2e-5 (`sample_vllm.py --check`). Samples from `generate_fast()` and vLLM agree (same model, 2,048 vs 4,096
 samples: mean length 1,306 vs 1,289, 55% vs 56% ending with EOS).

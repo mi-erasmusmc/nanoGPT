@@ -28,6 +28,7 @@ ap.add_argument('--max_len', type=int, default=8000)
 ap.add_argument('--seed', type=int, default=0)
 args = ap.parse_args()
 n_train, n_val, vocab_size, max_len, seed = args.n_train, args.n_val, args.vocab_size, args.max_len, args.seed
+assert n_train >= 0 and n_val >= 0 and vocab_size > 3 and max_len >= 3
 
 PAD, BOS, EOS = 0, 1, 2
 FIRST = 3  # first ordinary token
@@ -47,8 +48,11 @@ here = os.path.dirname(os.path.abspath(__file__))
 for split, n in (('train', n_train), ('val', n_val)):
     seqs = [sequence() for _ in range(n)]
     dtype = write_split(here, split, seqs, vocab_size)
-    lens = np.array([len(s) for s in seqs])
-    print(f"{split}: {n:,} sequences, {lens.sum():,} tokens, mean length {lens.mean():.0f}, "
-          f"median {np.median(lens):.0f}, max {lens.max():,}")
+    lens = np.array([len(s) for s in seqs], dtype=np.int64)
+    mean_l = lens.mean() if len(lens) else 0.0
+    med_l = float(np.median(lens)) if len(lens) else 0.0
+    max_l = int(lens.max()) if len(lens) else 0
+    print(f"{split}: {n:,} sequences, {lens.sum():,} tokens, mean length {mean_l:.0f}, "
+          f"median {med_l:.0f}, max {max_l:,}")
 save_meta(here, dict(vocab_size=vocab_size, dtype=np.dtype(dtype).name,
                      pad_id=PAD, bos_id=BOS, eos_id=EOS))

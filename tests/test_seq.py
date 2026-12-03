@@ -92,8 +92,9 @@ def test_kv_cache_matches_full_forward():
 
 
 def test_write_split_and_sequences_roundtrip():
-    """write_split + save_meta + Sequences round-trip for uint16, uint32, empty splits, and bounds."""
+    """write_split + save_meta + Sequences round-trip for uint16, uint32, empty, generators, negative indexing."""
     assert seqdata.n_targets(np.array([0, 1, 2, 10]), 5).tolist() == [0, 0, 1, 5]
+    assert seqdata.n_targets(np.array([0, 1, 2, 10], dtype=np.uint32), 5).tolist() == [0, 0, 1, 5]
     with tempfile.TemporaryDirectory() as d:
         for name, vocab, seqs in (
             ('u16', 100, [np.array([1, 5, 2]), np.array([1, 99, 0, 2])]),
@@ -102,17 +103,21 @@ def test_write_split_and_sequences_roundtrip():
         ):
             sub = os.path.join(d, name)
             os.makedirs(sub)
-            dt = seqdata.write_split(sub, 'train', seqs, vocab)
+            dt = seqdata.write_split(sub, 'train', (s for s in seqs), vocab)  # generator input
             seqdata.save_meta(sub, dict(vocab_size=vocab, dtype=np.dtype(dt).name))
             loaded = seqdata.Sequences(sub, 'train')
             assert len(loaded) == len(seqs)
             for i, s in enumerate(seqs):
-                assert np.array_equal(loaded.get(i, 1000), s)
-        # out-of-range token ids must raise
-        for bad in ([np.array([-1, 2])], [np.array([1, 100])]):
+                assert np.array_equal(loaded[i], s)
+                assert np.array_equal(loaded.get(i), s)
+            if seqs:
+                assert np.array_equal(loaded[-1], seqs[-1])
+                assert np.array_equal(loaded[-2], seqs[-2])
+        # out-of-range tokens and non-1D arrays must raise
+        for bad in ([np.array([-1, 2])], [np.array([1, 100])], [np.zeros((2, 2), dtype=np.int64)]):
             try:
                 seqdata.write_split(d, 'bad', bad, 100)
-                raise AssertionError("expected ValueError for out-of-range token")
+                raise AssertionError("expected ValueError for invalid sequence")
             except ValueError:
                 pass
     print("  write_split + Sequences round-trip ok")
@@ -133,16 +138,18 @@ def test_generate_fast_lengths_and_eos():
     assert all(torch.equal(o[:4], prompt[i].cpu()) for i, o in enumerate(out2))
     out = m.generate_fast(idx, 64, eos_id=5, generator=g)
     for o in out:
-        assert len(o) == 65 or (o[-1] == 5 and (o[1:-1] != 5).all())
-    assert all(len(o) <= 65 for o in out)
+        assert len(o) <= 65
+        assert (o[1:-1] != 5).all()
+        assert len(o) == 65 or o[-1] == 5
+    assert any(len(o) < 65 for o in out)
     print(f"  generate_fast: forced lengths ok; eos stops ok (mean length {np.mean([len(o) for o in out]):.1f})")
 
 
 def test_train_resume_and_sample_roundtrip():
-    """End-to-end mid-epoch resume (without passing --block_size) and sample_seq -> Sequences."""
+    """End-to-end resume (block_size sync, bf16->fp16 GradScaler, mid-epoch) + sample_seq -> Sequences."""
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
     with tempfile.TemporaryDirectory() as tmp:
-        for fn in ('train_seq.py', 'sample_seq.py', 'model.py', 'seqdata.py', 'configurator.py'):
+        for fn in ('train_seq.py', 'sample_seq.py', 'export_hf.py', 'model.py', 'seqdata.py', 'configurator.py'):
             os.symlink(os.path.join(repo, fn), os.path.join(tmp, fn))
         data_dir = os.path.join(tmp, 'data', 'tiny')
         os.makedirs(data_dir)
@@ -155,25 +162,41 @@ def test_train_resume_and_sample_roundtrip():
         common = ['--dataset=tiny', f'--out_dir={out_dir}', '--batch_size=4', '--gradient_accumulation_steps=2',
                   '--n_layer=2', '--n_head=2', '--n_embd=64', '--compile=False', '--eval_interval=2',
                   '--always_save_checkpoint=True']
-        # Train 1 epoch with block_size=64 and eval_interval=2 (mid-epoch checkpoint if n_steps is odd)
-        subprocess.run([sys.executable, 'train_seq.py', *common, '--block_size=64', '--max_epochs=1'],
+        # Train 1 epoch in bfloat16 with block_size=64; final eval runs even when n_steps % eval_interval != 0
+        subprocess.run([sys.executable, 'train_seq.py', *common, '--block_size=64', '--max_epochs=1', '--dtype=bfloat16'],
                        cwd=tmp, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         ck_path = os.path.join(out_dir, 'ckpt.pt')
         ck = torch.load(ck_path, map_location='cpu', weights_only=False)
-        assert ck['resume_epoch'] == 0 and ck['resume_step'] == ck['iter_num'] > 0
-        # Resume mid-epoch WITHOUT passing --block_size and finish epoch 0
+        assert ck['resume_epoch'] == 1 and ck['resume_step'] == 0
+        # Rewind to mid-epoch and resume WITHOUT --block_size and switching bfloat16 -> float16 (empty scaler state)
+        ck['iter_num'], ck['epoch'], ck['resume_epoch'], ck['resume_step'] = 2, 0, 0, 2
+        torch.save(ck, ck_path)
         subprocess.run([sys.executable, 'train_seq.py', *common, '--init_from=resume',
-                        '--eval_interval=0', '--max_epochs=1'],
+                        '--eval_interval=0', '--max_epochs=1', '--dtype=float16'],
                        cwd=tmp, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         ck2 = torch.load(ck_path, map_location='cpu', weights_only=False)
         assert ck2['model_args']['block_size'] == 64
         assert ck2['resume_epoch'] == 1 and ck2['resume_step'] == 0
-        assert ck2['iter_num'] > ck['iter_num']
-        # Sample and read back with seqdata.Sequences
-        subprocess.run([sys.executable, 'sample_seq.py', f'--out_dir={out_dir}', '--num_samples=8', '--batch_size=4'],
+        assert ck2['iter_num'] > 2
+        # Sample with auto batch_size=0 and read back via seqdata.Sequences[i]
+        subprocess.run([sys.executable, 'sample_seq.py', f'--out_dir={out_dir}', '--num_samples=8', '--batch_size=0'],
                        cwd=tmp, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         samples = seqdata.Sequences(out_dir, 'samples')
-        assert len(samples) == 8 and all(samples.get(i, 100)[0] == 1 for i in range(8))
+        assert len(samples) == 8 and all(samples[i][0] == 1 for i in range(8))
+        # Check export_hf.py parity + NaN rejection when transformers is available
+        try:
+            import transformers  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            subprocess.run([sys.executable, 'export_hf.py', f'--ckpt={ck_path}', f'--out={tmp}/hf'],
+                           cwd=tmp, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            ck2['model']['transformer.wte.weight'].fill_(float('nan'))
+            bad_ck = os.path.join(out_dir, 'bad.pt')
+            torch.save(ck2, bad_ck)
+            r = subprocess.run([sys.executable, 'export_hf.py', f'--ckpt={bad_ck}', f'--out={tmp}/hf_bad'],
+                               cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert r.returncode != 0 and not os.path.exists(f'{tmp}/hf_bad')
     print("  train_seq resume + sample_seq -> Sequences round-trip ok")
 
 

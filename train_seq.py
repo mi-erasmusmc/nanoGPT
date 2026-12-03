@@ -83,17 +83,18 @@ config = {k: globals()[k] for k in config_keys}
 
 ddp = int(os.environ.get('RANK', -1)) != -1
 if ddp:
-    init_process_group(backend=backend)
     ddp_rank = int(os.environ['RANK'])
     ddp_local_rank = int(os.environ['LOCAL_RANK'])
     ddp_world_size = int(os.environ['WORLD_SIZE'])
     if 'cuda' in device:
         device = f'cuda:{ddp_local_rank}'
         torch.cuda.set_device(device)
+    init_process_group(backend=backend)
     master_process = ddp_rank == 0
-    assert gradient_accumulation_steps % ddp_world_size == 0
+    assert gradient_accumulation_steps > 0 and gradient_accumulation_steps % ddp_world_size == 0
     gradient_accumulation_steps //= ddp_world_size
 else:
+    assert gradient_accumulation_steps > 0
     master_process = True
     ddp_rank, ddp_world_size = 0, 1
 
@@ -131,6 +132,9 @@ elif init_from == 'resume':
         if k in config:
             config[k] = model_args[k]
     block_size = model_args['block_size']
+    assert meta['vocab_size'] <= model_args['vocab_size'], (
+        f"dataset vocab_size ({meta['vocab_size']}) exceeds checkpoint vocab_size ({model_args['vocab_size']})"
+    )
     model = GPT(GPTConfig(**model_args))
     state_dict = {k.removeprefix('_orig_mod.'): v for k, v in checkpoint['model'].items()}
     model.load_state_dict(state_dict)
@@ -141,6 +145,7 @@ elif init_from == 'resume':
 else:
     raise ValueError(f"init_from must be 'scratch' or 'resume', not {init_from!r}")
 
+assert len(train_data) > 0, f"no training sequences in {data_dir}"
 train_targets = n_targets(train_data.lengths, block_size)
 tok_per_epoch = int(train_targets.sum())
 cut = int((train_data.lengths > block_size + 1).sum())
@@ -150,8 +155,6 @@ if master_process:
     print(f"val: {len(val_data):,} sequences")
 
 def to_device(a):
-    if a is None:
-        return None
     t = torch.from_numpy(a)
     if device_type == 'cuda':
         return t.pin_memory().to(device, non_blocking=True)
@@ -178,11 +181,11 @@ def epoch_plan(epoch):
     return plan[ddp_rank::ddp_world_size]
 
 model.to(device)
-scaler = torch.amp.GradScaler(device_type, enabled=(dtype == 'float16'))
+scaler = torch.amp.GradScaler(device_type, enabled=(device_type == 'cuda' and dtype == 'float16'))
 optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type)
 if init_from == 'resume':
     optimizer.load_state_dict(checkpoint['optimizer'])
-    if 'scaler' in checkpoint:
+    if scaler.is_enabled() and checkpoint.get('scaler'):
         scaler.load_state_dict(checkpoint['scaler'])
 checkpoint = None
 
@@ -216,7 +219,7 @@ def evaluate(seqs, n_max):
     if ddp:
         dist.all_reduce(stats)
     raw_model.train()
-    return stats[0].item() / max(stats[1].item(), 1.0)
+    return stats[0].item() / stats[1].item() if stats[1].item() > 0 else float('nan')
 
 def get_lr(it):
     if it < warmup_iters:
@@ -227,8 +230,11 @@ def get_lr(it):
     coeff = 0.5 * (1.0 + math.cos(math.pi * min(1.0, decay_ratio)))
     return min_lr + coeff * (learning_rate - min_lr)
 
+last_eval_iter = iter_num
+
 def eval_and_checkpoint(resume_epoch, resume_step):
-    global best_val_loss
+    global best_val_loss, last_eval_iter
+    last_eval_iter = iter_num
     t = time.time()
     train_loss = evaluate(train_data, eval_train_seqs) if eval_train_seqs else float('nan')
     val_loss = evaluate(val_data, eval_val_seqs)
@@ -237,10 +243,14 @@ def eval_and_checkpoint(resume_epoch, resume_step):
               f"({time.time() - t:.0f}s)")
         if wandb_log:
             wandb.log({"iter": iter_num, "epoch": epoch, "train/loss": train_loss, "val/loss": val_loss})
-        with open(os.path.join(out_dir, 'log.csv'), 'a') as f:
+        log_path = os.path.join(out_dir, 'log.csv')
+        write_header = not os.path.exists(log_path) or os.path.getsize(log_path) == 0
+        with open(log_path, 'a') as f:
+            if write_header:
+                f.write("epoch,iter,train_loss,val_loss\n")
             f.write(f"{epoch},{iter_num},{train_loss:.6f},{val_loss:.6f}\n")
         if val_loss < best_val_loss or always_save_checkpoint:
-            best_val_loss = min(best_val_loss, val_loss)
+            best_val_loss = min(best_val_loss, val_loss) if not math.isnan(val_loss) else best_val_loss
             checkpoint = {
                 'model': raw_model.state_dict(),
                 'optimizer': optimizer.state_dict(),
@@ -325,6 +335,9 @@ while epoch < max_epochs:
     if not eval_interval:
         eval_and_checkpoint(epoch + 1, 0)
     epoch += 1
+
+if eval_interval and iter_num != last_eval_iter:
+    eval_and_checkpoint(epoch, 0)
 
 if ddp:
     destroy_process_group()
