@@ -15,6 +15,20 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
+try:  # PyTorch >= 2.10: native FlashAttention-2 variable-length attention for packed rows
+    from torch.nn.attention.varlen import varlen_attn
+except ImportError:
+    varlen_attn = None
+
+def _cu_seqlens_mask(cu_seqlens, B, T):
+    """Boolean causal document mask (B, 1, T, T) from cumulative lengths (float32 / CPU fallback)."""
+    lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+    doc_ids = torch.repeat_interleave(
+        torch.arange(len(lengths), device=cu_seqlens.device), lengths, output_size=B * T
+    ).view(B, T)
+    q = torch.arange(T, device=cu_seqlens.device)
+    return ((doc_ids[:, :, None] == doc_ids[:, None, :]) & (q[:, None] >= q[None, :]))[:, None]
+
 class LayerNorm(nn.Module):
     """ LayerNorm but with an optional bias. PyTorch doesn't support simply bias=False """
 
@@ -49,27 +63,36 @@ class CausalSelfAttention(nn.Module):
             self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
                                         .view(1, 1, config.block_size, config.block_size))
 
-    def forward(self, x):
+    def forward(self, x, cu_seqlens=None, attn_mask=None):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
 
-        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
+        # calculate query, key, values for all heads in batch
         q, k, v  = self.c_attn(x).split(self.n_embd, dim=2)
-        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-
-        # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
-        if self.flash:
-            # efficient attention using Flash Attention CUDA kernels
-            y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=self.dropout if self.training else 0, is_causal=True)
+        if cu_seqlens is not None:
+            # packed rows on CUDA (fp16/bf16): native FlashAttention-2 varlen (no attention dropout)
+            q = q.view(B * T, self.n_head, C // self.n_head)
+            k = k.view(B * T, self.n_head, C // self.n_head)
+            v = v.view(B * T, self.n_head, C // self.n_head)
+            y = varlen_attn(q, k, v, cu_seqlens, cu_seqlens, T, T, window_size=(-1, 0)).view(B, T, C)
         else:
-            # manual implementation of attention
-            att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-            att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
-            att = F.softmax(att, dim=-1)
-            att = self.attn_dropout(att)
-            y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
-        y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
+            k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+            q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+            v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+
+            # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
+            if attn_mask is not None:
+                y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=self.dropout if self.training else 0)
+            elif self.flash:
+                # efficient attention using Flash Attention CUDA kernels
+                y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=self.dropout if self.training else 0, is_causal=True)
+            else:
+                # manual implementation of attention
+                att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+                att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
+                att = F.softmax(att, dim=-1)
+                att = self.attn_dropout(att)
+                y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
+            y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 
         # output projection
         y = self.resid_dropout(self.c_proj(y))
@@ -100,8 +123,8 @@ class Block(nn.Module):
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
         self.mlp = MLP(config)
 
-    def forward(self, x):
-        x = x + self.attn(self.ln_1(x))
+    def forward(self, x, cu_seqlens=None, attn_mask=None):
+        x = x + self.attn(self.ln_1(x), cu_seqlens, attn_mask)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -167,24 +190,49 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, pos=None, cu_seqlens=None, reduction='mean'):
+        """
+        idx, targets: (b, t); targets == -1 are ignored.
+        pos: optional (b, t) position of each token within its own sequence (packed rows,
+             positions restart at 0 for every sequence); default 0..t-1 for every row.
+        cu_seqlens: optional 1-D int32 tensor of cumulative sequence lengths in [0, b * t]
+             for packed rows (uses native FlashAttention-2 varlen_attn on CUDA fp16/bf16,
+             with a boolean SDPA mask fallback on float32/CPU).
+        reduction: 'mean' (default) or 'sum' of the per-token losses. 'sum' lets the caller
+             divide by the number of target tokens in the whole optimizer step, so every
+             token gets the same weight however the micro-batches are filled.
+        """
         device = idx.device
         b, t = idx.size()
         assert t <= self.config.block_size, f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
-        pos = torch.arange(0, t, dtype=torch.long, device=device) # shape (t)
+        if pos is None:
+            pos = torch.arange(0, t, dtype=torch.long, device=device) # shape (t)
 
         # forward the GPT model itself
         tok_emb = self.transformer.wte(idx) # token embeddings of shape (b, t, n_embd)
-        pos_emb = self.transformer.wpe(pos) # position embeddings of shape (t, n_embd)
+        pos_emb = self.transformer.wpe(pos) # position embeddings of shape (t, n_embd) or (b, t, n_embd)
         x = self.transformer.drop(tok_emb + pos_emb)
+        cu, attn_mask = None, None
+        if cu_seqlens is not None:
+            use_varlen = (
+                varlen_attn is not None and device.type == 'cuda' and (
+                    (torch.is_autocast_enabled('cuda') and torch.get_autocast_dtype('cuda') in (torch.float16, torch.bfloat16))
+                    or tok_emb.dtype in (torch.float16, torch.bfloat16)
+                )
+            )
+            if use_varlen:
+                cu = cu_seqlens
+            else:
+                attn_mask = _cu_seqlens_mask(cu_seqlens, b, t)
         for block in self.transformer.h:
-            x = block(x)
+            x = block(x, cu, attn_mask)
         x = self.transformer.ln_f(x)
 
         if targets is not None:
             # if we are given some desired targets also calculate the loss
             logits = self.lm_head(x)
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1,
+                                   reduction=reduction)
         else:
             # inference-time mini-optimization: only forward the lm_head on the very last position
             logits = self.lm_head(x[:, [-1], :]) # note: using list [-1] to preserve the time dim
@@ -328,3 +376,90 @@ class GPT(nn.Module):
             idx = torch.cat((idx, idx_next), dim=1)
 
         return idx
+
+    @torch.no_grad()
+    def _forward_cached(self, idx, p0, cache):
+        """
+        Forward tokens idx (b, t) at positions p0..p0+t-1, reading and writing the
+        key/value cache (n_layer, 2, b, n_head, max_len, head_dim). Either a prefill
+        (p0 == 0) or one new token per row (t == 1). Returns last-position logits (b, vocab).
+        """
+        b, t = idx.shape
+        assert not self.training, "call model.eval() before cached generation"
+        assert p0 == 0 or t == 1
+        tr = self.transformer
+        x = tr.wte(idx) + tr.wpe.weight[p0:p0 + t]
+        for li, block in enumerate(tr.h):
+            a = block.attn
+            H, C = a.n_head, a.n_embd
+            q, k, v = a.c_attn(block.ln_1(x)).split(C, dim=2)
+            q = q.view(b, t, H, C // H).transpose(1, 2)
+            cache[li, 0, :, :, p0:p0 + t] = k.view(b, t, H, C // H).transpose(1, 2)
+            cache[li, 1, :, :, p0:p0 + t] = v.view(b, t, H, C // H).transpose(1, 2)
+            y = F.scaled_dot_product_attention(q, cache[li, 0, :, :, :p0 + t], cache[li, 1, :, :, :p0 + t],
+                                               is_causal=t > 1)
+            x = x + a.c_proj(y.transpose(1, 2).reshape(b, t, C))
+            x = x + block.mlp(block.ln_2(x))
+        return self.lm_head(tr.ln_f(x[:, -1]))
+
+    @torch.no_grad()
+    def generate_fast(self, idx, max_new_tokens, temperature=1.0, top_k=None, eos_id=None,
+                      lengths=None, generator=None):
+        """
+        Batched sampling with a key/value cache: each new token costs a forward pass of one
+        position, where generate() re-runs the whole sequence. Same distribution as generate().
+        idx: (b, t0) prompts of equal length, e.g. a column of BOS tokens.
+        eos_id: a row stops after sampling this token (kept in the output).
+        lengths: optional (b,) total length of each row (prompt included).
+        Returns a list of b 1-D LongTensors (CPU): prompt + sampled tokens.
+        The last sampled token is never fed back in, so a row can be block_size + 1 long.
+        Call model.eval() first; runs in the model's dtype.
+
+        Sampling uses float64 probabilities: float32 torch.multinomial on CUDA (PyTorch <= 2.15)
+        oversamples tokens with p ~ 1e-7 and almost never draws p < 3e-8, which matters when
+        many rare tokens are generated over many steps.
+        """
+        assert temperature > 0
+        assert top_k is None or top_k > 0
+        cfg = self.config
+        b, t0 = idx.shape
+        T = min(t0 + max_new_tokens, cfg.block_size + 1)  # longest output row
+        assert 1 <= t0 <= cfg.block_size and T > t0
+        H, C = cfg.n_head, cfg.n_embd
+        dtype = next(self.parameters()).dtype
+        cache = torch.empty(cfg.n_layer, 2, b, H, max(T - 1, t0), C // H, device=idx.device, dtype=dtype)
+        out = torch.full((b, T), -1, dtype=torch.long, device=idx.device)
+        out[:, :t0] = idx
+        stop = torch.full((b,), T, dtype=torch.long, device=idx.device)  # row length limit
+        if lengths is not None:
+            ls = torch.as_tensor(lengths, device=idx.device)
+            assert ls.shape == (b,), f"lengths must have shape ({b},), got {tuple(ls.shape)}"
+            stop = torch.clamp(ls, t0 + 1, T)
+        rows = torch.arange(b, device=idx.device)     # output row of each live cache row
+        alive = torch.ones(b, dtype=torch.bool, device=idx.device)
+        logits = self._forward_cached(idx, 0, cache)
+        for t in range(t0, T):
+            logits = logits.double() / temperature
+            if top_k is not None:
+                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                logits[logits < v[:, [-1]]] = -float('Inf')
+            tok = torch.multinomial(F.softmax(logits, dim=-1), 1, generator=generator).squeeze(1)
+            out[rows[alive], t] = tok[alive]
+            alive &= stop[rows] > t + 1
+            if eos_id is not None:
+                alive &= tok != eos_id
+            n_alive = int(alive.sum())
+            if n_alive == 0 or t == T - 1:
+                break
+            if n_alive < 0.75 * rows.numel():
+                # drop finished rows from the cache, in place (no second cache)
+                keep = alive.nonzero().squeeze(1)
+                for j, k in enumerate(keep.tolist()):
+                    if j != k:
+                        cache[:, :, j, :, :t].copy_(cache[:, :, k, :, :t])
+                cache = cache[:, :, :n_alive]
+                rows, tok, alive = rows[keep], tok[keep], alive[keep]
+            logits = self._forward_cached(tok[:, None], t, cache)
+        out = out.cpu()
+        n = (out >= 0).sum(1).tolist()
+        return [out[i, :n[i]] for i in range(b)]

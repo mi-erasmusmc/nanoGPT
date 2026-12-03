@@ -3,6 +3,13 @@
 
 ![nanoGPT](assets/nanogpt.jpg)
 
+---
+
+**This fork (mi-erasmusmc)** adds faster training and sampling for datasets of many short,
+variable-length sequences (e.g. one sequence of event tokens per patient): sequence packing
+with native FlashAttention-2 `varlen_attn`, token-weighted loss, a batched KV-cache sampler, and export
+to Hugging Face for sampling with vLLM. See [SEQUENCES.md](SEQUENCES.md). The original
+nanoGPT files work as before.
 
 ---
 
