@@ -5,11 +5,10 @@ what differs is the data:
 
 - every sequence is seen whole once per epoch (train.py takes random windows of one
   long token stream);
-- batch_mode 'pack' (default) packs whole sequences into rows with a document attention
-  mask, so no compute goes to padding; 'bucket' and 'pad' are there for comparison;
+- whole sequences are packed into rows with a document attention mask, so no compute goes
+  to padding and rows stay a fixed shape for torch.compile;
 - the loss is averaged over all target tokens in the optimizer step, so every token has
-  the same weight however full each micro-batch is (with padding or bucketing, averaging
-  per micro-batch would over-weight tokens in short batches);
+  the same weight however full each micro-batch is;
 - validation loss is computed over the whole validation split, weighted by tokens.
 
 Single GPU:
@@ -30,7 +29,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.distributed import init_process_group, destroy_process_group
 
 from model import GPTConfig, GPT, document_block_mask
-from seqdata import Sequences, load_meta, make_plan, collate, n_targets
+from seqdata import Sequences, load_meta, plan_pack, collate, n_targets
 
 # -----------------------------------------------------------------------------
 # default config values
@@ -48,18 +47,15 @@ wandb_project = 'seq'
 wandb_run_name = 'gpt'
 # data
 dataset = 'toy_seq'
-batch_mode = 'pack' # 'pack', 'bucket' or 'pad'
-batch_size = 16 # rows per micro-batch (pack: each row holds several sequences)
+batch_size = 16 # packed rows per micro-batch (each row holds several sequences)
 gradient_accumulation_steps = 4
 block_size = 2048 # longest sequence (in next-token targets); longer ones are cut
-bucket_round = 128 # bucket: pad batches to a multiple of this (fewer shapes to compile)
-bucket_pool = 64 # bucket: sort by length within random pools of this many batches
-pack_pool = 4096 # pack: sequences per packing pool
+pack_pool = 4096 # sequences per packing pool
 # model
 n_layer = 8
 n_head = 8
 n_embd = 512
-dropout = 0.0 # in 'pack' mode, dropout is not applied to attention probabilities
+dropout = 0.0 # attention-probability dropout is not applied on CUDA (FlexAttention)
 bias = False
 # adamw optimizer
 learning_rate = 3e-4
@@ -116,7 +112,7 @@ meta = load_meta(data_dir)
 train_data = Sequences(data_dir, 'train')
 val_data = Sequences(data_dir, 'val')
 
-# init (before dataset stats / dynamo cache setup so resume syncs block_size)
+# init (before dataset stats so resume syncs block_size)
 iter_num = 0
 epoch = 0
 start_step = 0
@@ -145,10 +141,6 @@ elif init_from == 'resume':
 else:
     raise ValueError(f"init_from must be 'scratch' or 'resume', not {init_from!r}")
 
-if batch_mode == 'bucket' and compile:
-    torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit,
-                                                4 * (block_size // bucket_round + 1))
-
 train_targets = n_targets(train_data.lengths, block_size)
 tok_per_epoch = int(train_targets.sum())
 cut = int((train_data.lengths > block_size + 1).sum())
@@ -165,19 +157,18 @@ def to_device(a):
         return t.pin_memory().to(device, non_blocking=True)
     return t.to(device)
 
-def batches(seqs, plan, mode):
+def batches(seqs, plan):
     """Yield (X, Y, pos, block_mask, n_target_tokens) on the device."""
     for b in plan:
-        X, Y, P, D = collate(seqs, b, mode, batch_size, block_size, bucket_round)
+        X, Y, P, D = collate(seqs, b, batch_size, block_size)
         n = int((Y >= 0).sum())
         X, Y, P, D = map(to_device, (X, Y, P, D))
-        yield X, Y, P, (document_block_mask(D) if D is not None else None), n
+        yield X, Y, P, document_block_mask(D), n
 
 def epoch_plan(epoch):
     """This rank's micro-batches for one epoch, a whole number of optimizer steps."""
     rng = np.random.default_rng(seed + epoch)   # same on every rank, then split
-    plan = make_plan(batch_mode, train_data.lengths, batch_size, block_size, rng,
-                     bucket_pool=bucket_pool, pack_pool=pack_pool)
+    plan = plan_pack(train_data.lengths, batch_size, block_size, rng, pool=pack_pool)
     per_step = gradient_accumulation_steps * ddp_world_size
     assert len(plan) >= per_step, (
         f"epoch {epoch} has only {len(plan)} micro-batches, need at least {per_step} "
@@ -206,18 +197,18 @@ raw_model = model.module if ddp else model
 iters_per_epoch = len(epoch_plan(0)) // gradient_accumulation_steps
 max_iters = max_epochs * iters_per_epoch
 if master_process:
-    print(f"batch_mode {batch_mode}: {iters_per_epoch:,} optimizer steps per epoch, {max_iters:,} in all")
+    print(f"packed training: {iters_per_epoch:,} optimizer steps per epoch, {max_iters:,} in all")
 
 @torch.no_grad()
 def evaluate(seqs, n_max):
     """Token-weighted mean loss over the first n_max sequences (0 = all)."""
     raw_model.eval()
     lengths = seqs.lengths if not n_max else seqs.lengths[:n_max]
-    plan = make_plan(batch_mode, lengths, batch_size, block_size, np.random.default_rng(0),
-                     shuffle=False, bucket_pool=bucket_pool, pack_pool=pack_pool)
+    plan = plan_pack(lengths, batch_size, block_size, np.random.default_rng(0),
+                     pool=pack_pool, shuffle=False)
     plan = plan[ddp_rank::ddp_world_size]
     stats = torch.zeros(2, device=device, dtype=torch.float64)
-    for X, Y, P, M, n in batches(seqs, plan, batch_mode):
+    for X, Y, P, M, n in batches(seqs, plan):
         with ctx:
             _, loss = raw_model(X, Y, pos=P, block_mask=M, reduction='sum')
         stats[0] += loss.double()
@@ -302,7 +293,7 @@ while epoch < max_epochs:
         # DDP averages gradients over ranks, so scale by world size to get a plain sum
         scale = ddp_world_size / max(n_step, 1)
         loss_sum = torch.zeros((), device=device)
-        for micro_step, (X, Y, P, M, n) in enumerate(batches(train_data, step_plan, batch_mode)):
+        for micro_step, (X, Y, P, M, n) in enumerate(batches(train_data, step_plan)):
             if ddp:
                 model.require_backward_grad_sync = (micro_step == gradient_accumulation_steps - 1)
             with ctx:

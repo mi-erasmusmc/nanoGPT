@@ -27,9 +27,13 @@ def document_block_mask(doc_ids):
     Attention mask for packed rows: position q may attend to position kv only if both
     belong to the same sequence (doc_ids[b, q] == doc_ids[b, kv]) and kv <= q.
     doc_ids: (B, T) integer tensor; give each padding position its own id.
+    Returns a FlexAttention BlockMask on CUDA, or a boolean (B, 1, T, T) mask on CPU.
     """
-    assert create_block_mask is not None, "packing needs FlexAttention (PyTorch >= 2.5)"
     B, T = doc_ids.shape
+    if doc_ids.device.type != 'cuda':
+        q = torch.arange(T, device=doc_ids.device)
+        return ((doc_ids[:, :, None] == doc_ids[:, None, :]) & (q[:, None] >= q[None, :]))[:, None]
+    assert create_block_mask is not None, "packing needs FlexAttention (PyTorch >= 2.5)"
     def mask_mod(b, h, q, kv):
         return (doc_ids[b, q] == doc_ids[b, kv]) & (q >= kv)
     kw = dict(_compile=True) if '_compile' in inspect.signature(create_block_mask).parameters else {}
@@ -80,9 +84,12 @@ class CausalSelfAttention(nn.Module):
 
         # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
         if block_mask is not None:
-            # packed rows: causal attention within each sequence only (no attention dropout)
-            flex = flex_attention if torch.compiler.is_compiling() else _flex_compiled
-            y = flex(q, k, v, block_mask=block_mask)
+            if isinstance(block_mask, torch.Tensor):
+                y = F.scaled_dot_product_attention(q, k, v, attn_mask=block_mask, dropout_p=self.dropout if self.training else 0)
+            else:
+                # packed rows on CUDA: causal attention within each sequence only (no attention dropout)
+                flex = flex_attention if torch.compiler.is_compiling() else _flex_compiled
+                y = flex(q, k, v, block_mask=block_mask)
         elif self.flash:
             # efficient attention using Flash Attention CUDA kernels
             y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=self.dropout if self.training else 0, is_causal=True)

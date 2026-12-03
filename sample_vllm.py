@@ -1,7 +1,7 @@
 """
 Sample many whole sequences with vLLM from a folder made by export_hf.py. Typically 50-100x
-faster than one-at-a-time sampling, and several times faster than sample_seq.py.
-Output uses the dataset format (seqdata.py): {out}/samples.bin and samples_offsets.npy.
+faster than one-at-a-time sampling, and faster than sample_seq.py at large scale.
+Output uses the dataset format (seqdata.py): {out_dir}/{split_name}.bin, offsets, and meta.pkl.
 
 Every sequence starts from BOS and stops at EOS (kept) or after block_size + 1 tokens.
 Precision: float32 matches the float32 model to ~1e-4 in log-probability (with
@@ -9,11 +9,8 @@ TRITON_F32_DEFAULT=ieee, set below; vLLM's default TF32 attention was ~5e-2 off)
 float16 is about twice as fast with ~1e-2 error at the 99th percentile; bfloat16 is
 less accurate still. --check N measures it on your model.
 
-$ python sample_vllm.py --model=out-toy-seq/hf --n=100000 --out=out-toy-seq
-$ python sample_vllm.py --model=out-toy-seq/hf --check=16 --n=0       # accuracy only
-$ python sample_vllm.py --model=out-toy-seq/hf --bench=data/toy_seq   # speed only
---bench forces each sequence's length to one drawn from that dataset's validation split
-(EOS ignored), so speed can be measured on an untrained model and compared with bench_seq.py.
+$ python sample_vllm.py --model=out-toy-seq/hf --out_dir=out-toy-seq --num_samples=100000
+$ python sample_vllm.py --model=out-toy-seq/hf --check=16 --num_samples=0   # accuracy only
 
 vLLM is a separate install (pip install vllm); it pins its own PyTorch version, so a separate
 virtual environment is easiest.
@@ -26,8 +23,8 @@ import time
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument('--model', required=True, help='folder from export_hf.py')
-ap.add_argument('--out', default='', help='folder for samples.bin / samples_offsets.npy')
-ap.add_argument('--n', type=int, default=1000, help='sequences to sample')
+ap.add_argument('--out_dir', default='', help='folder for samples.bin / samples_offsets.npy / meta.pkl')
+ap.add_argument('--num_samples', type=int, default=1000, help='sequences to sample')
 ap.add_argument('--temperature', type=float, default=1.0)
 ap.add_argument('--top_p', type=float, default=1.0)
 ap.add_argument('--top_k', type=int, default=0, help='0 = off')
@@ -38,12 +35,10 @@ ap.add_argument('--gpu_mem', type=float, default=0.5, help="share of the GPU's m
 ap.add_argument('--max_num_seqs', type=int, default=512)
 ap.add_argument('--chunk', type=int, default=20000, help='sequences per generate() call')
 ap.add_argument('--check', type=int, default=0, help='compare log-probs with transformers on this many samples')
-ap.add_argument('--bench', default='', help='data dir: time forced-length generation, write nothing')
-ap.add_argument('--bench_n', type=int, default=2000)
 ap.add_argument('--split_name', default='samples', help='output split name (samples.bin / samples_offsets.npy)')
 args = ap.parse_args()
-if not args.bench and args.n > 0 and not args.out:
-    raise SystemExit('--out is required')
+if args.num_samples > 0 and not args.out_dir:
+    raise SystemExit('--out_dir is required')
 
 # exact float32 attention (see above); the FlashInfer sampler needs nvcc to JIT-compile
 if args.dtype == 'float32':
@@ -73,25 +68,6 @@ llm = LLM(model=args.model, skip_tokenizer_init=True, dtype=args.dtype, max_mode
 log(f"vLLM ready in {time.time() - t:.0f}s ({args.dtype})")
 prompt = {'prompt_token_ids': [bos]}
 
-if args.bench:
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from seqdata import Sequences
-    lengths = Sequences(args.bench, 'val').lengths
-    rng = np.random.default_rng(args.seed)
-    lens = np.clip(rng.choice(lengths, args.bench_n), 2, 1 + max_new)
-    def go(ls):
-        sps = [SamplingParams(temperature=args.temperature, max_tokens=int(L) - 1, ignore_eos=True,
-                              detokenize=False) for L in ls]
-        t = time.time()
-        outs = llm.generate([prompt] * len(ls), sps, use_tqdm=False)
-        assert [len(o.outputs[0].token_ids) for o in outs] == [int(L) - 1 for L in ls]
-        return time.time() - t
-    go(lens[:64])  # warm-up
-    el = go(lens)
-    log(f"bench ({args.dtype}): {len(lens):,} sequences, mean length {lens.mean():.0f}, "
-        f"{1000 * el / len(lens):.2f} ms/sequence, {(lens - 1).sum() / el:,.0f} new tokens/s")
-    sys.exit(0)
-
 def sampling(**kw):
     p = dict(temperature=args.temperature, top_p=args.top_p, max_tokens=max_new, detokenize=False)
     if eos is not None:
@@ -120,27 +96,27 @@ if args.check:
     else:
         log(f"check ({args.dtype}, {len(seqs)} sequences): no non-prompt tokens to compare")
 
-if args.n > 0:
+if args.num_samples > 0:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from seqdata import write_split, save_meta
     seqs, t0 = [], time.time()
-    for c in range(0, args.n, args.chunk):
-        m = min(args.chunk, args.n - c)
+    for c in range(0, args.num_samples, args.chunk):
+        m = min(args.chunk, args.num_samples - c)
         for o in llm.generate([prompt] * m, sampling(), use_tqdm=False):
             s = [bos] + list(o.outputs[0].token_ids)
             if o.outputs[0].finish_reason == 'stop' and eos is not None and s[-1] != eos:
                 s.append(eos)
             seqs.append(np.array(s))
         el = time.time() - t0
-        log(f"{len(seqs):,}/{args.n:,} sequences, {1000 * el / len(seqs):.2f} ms/sequence")
-    os.makedirs(args.out, exist_ok=True)
-    dtype_out = write_split(args.out, args.split_name, seqs, meta['vocab_size'])
+        log(f"{len(seqs):,}/{args.num_samples:,} sequences, {1000 * el / len(seqs):.2f} ms/sequence")
+    os.makedirs(args.out_dir, exist_ok=True)
+    dtype_out = write_split(args.out_dir, args.split_name, seqs, meta['vocab_size'])
     out_meta = dict(vocab_size=meta['vocab_size'], dtype=np.dtype(dtype_out).name)
     for k in ('bos_id', 'eos_id', 'pad_id'):
         if meta.get(k) is not None:
             out_meta[k] = meta[k]
-    save_meta(args.out, out_meta)
+    save_meta(args.out_dir, out_meta)
     lens = np.array([len(s) for s in seqs])
     ended = np.mean([s[-1] == eos for s in seqs]) if eos is not None else float('nan')
-    log(f"wrote {args.out}/{args.split_name}.bin: {len(seqs):,} sequences, mean length {lens.mean():.0f}, "
+    log(f"wrote {args.out_dir}/{args.split_name}.bin: {len(seqs):,} sequences, mean length {lens.mean():.0f}, "
         f"{ended:.1%} ended with EOS")

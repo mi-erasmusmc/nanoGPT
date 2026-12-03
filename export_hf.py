@@ -14,31 +14,20 @@ sampled token is never fed back in, so that row is never read.
 
 $ python export_hf.py --ckpt=out-toy-seq/ckpt.pt --out=out-toy-seq/hf
 """
+import argparse
 import json
 import os
-import sys
 
 import torch
 
 from model import GPT, GPTConfig
 
-ckpt, out, tol = 'out/ckpt.pt', '', 1e-3
-for arg in sys.argv[1:]:
-    if arg in ('-h', '--help'):
-        raise SystemExit(__doc__)
-    if '=' not in arg:
-        raise SystemExit(f"expected --key=value, got {arg}\n{__doc__}")
-    k, v = arg.lstrip('-').split('=', 1)
-    if k == 'ckpt':
-        ckpt = v
-    elif k == 'out':
-        out = v
-    elif k == 'tol':
-        tol = float(v)
-    else:
-        raise SystemExit(f"unknown argument {arg}\n{__doc__}")
-if not out:
-    raise SystemExit(__doc__)
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+ap.add_argument('--ckpt', default='out/ckpt.pt', help='nanoGPT checkpoint path')
+ap.add_argument('--out', required=True, help='output Hugging Face folder')
+ap.add_argument('--tol', type=float, default=1e-3, help='max allowed |logit diff| vs nanoGPT')
+cli = ap.parse_args()
+ckpt, out, tol = cli.ckpt, cli.out, cli.tol
 
 from transformers import GPT2Config, GPT2LMHeadModel  # noqa: E402
 

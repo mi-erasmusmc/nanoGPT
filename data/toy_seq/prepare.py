@@ -1,6 +1,6 @@
 """
-A synthetic dataset of many variable-length sequences, for trying train_seq.py,
-sample_seq.py and bench_seq.py without real data.
+A synthetic dataset of many variable-length sequences, for trying train_seq.py and
+sample_seq.py without real data.
 
 Each sequence is BOS, then tokens, then EOS. Lengths are log-normal (median ~550,
 long right tail, capped at max_len), so most sequences are much shorter than the
@@ -11,6 +11,7 @@ tokens repeat from that set, so a good model has to use the sequence's own histo
 $ python data/toy_seq/prepare.py                     # 50,000 train / 5,000 val
 $ python data/toy_seq/prepare.py --n_train=200000    # bigger
 """
+import argparse
 import os
 import sys
 
@@ -19,20 +20,14 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 from seqdata import write_split, save_meta  # noqa: E402
 
-n_train, n_val = 50_000, 5_000
-vocab_size = 4096
-max_len = 8000
-seed = 0
-valid = {'n_train', 'n_val', 'vocab_size', 'max_len', 'seed'}
-for arg in sys.argv[1:]:
-    if arg in ('-h', '--help'):
-        raise SystemExit(__doc__)
-    if '=' not in arg:
-        raise SystemExit(f"expected --key=value, got {arg}\n{__doc__}")
-    k, v = arg.lstrip('-').split('=', 1)
-    if k not in valid:
-        raise SystemExit(f"unknown argument --{k}\n{__doc__}")
-    globals()[k] = int(v)
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+ap.add_argument('--n_train', type=int, default=50_000)
+ap.add_argument('--n_val', type=int, default=5_000)
+ap.add_argument('--vocab_size', type=int, default=4096)
+ap.add_argument('--max_len', type=int, default=8000)
+ap.add_argument('--seed', type=int, default=0)
+args = ap.parse_args()
+n_train, n_val, vocab_size, max_len, seed = args.n_train, args.n_val, args.vocab_size, args.max_len, args.seed
 
 PAD, BOS, EOS = 0, 1, 2
 FIRST = 3  # first ordinary token

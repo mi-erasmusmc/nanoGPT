@@ -3,7 +3,6 @@
 
 out_dir = 'out-toy-seq'
 dataset = 'toy_seq'
-batch_mode = 'pack'
 batch_size = 16
 gradient_accumulation_steps = 2
 block_size = 2048
