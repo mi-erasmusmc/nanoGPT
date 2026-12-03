@@ -1,0 +1,304 @@
+"""
+Train a GPT on a dataset of many separate, variable-length sequences (see seqdata.py),
+e.g. one sequence of event tokens per patient. Same model and optimizer as train.py;
+what differs is the data:
+
+- every sequence is seen whole once per epoch (train.py takes random windows of one
+  long token stream);
+- batch_mode 'pack' (default) packs whole sequences into rows with a document attention
+  mask, so no compute goes to padding; 'bucket' and 'pad' are there for comparison;
+- the loss is averaged over all target tokens in the optimizer step, so every token has
+  the same weight however full each micro-batch is (with padding or bucketing, averaging
+  per micro-batch would over-weight tokens in short batches);
+- validation loss is computed over the whole validation split, weighted by tokens.
+
+Single GPU:
+$ python train_seq.py config/train_toy_seq.py
+DDP on 2 GPUs:
+$ torchrun --standalone --nproc_per_node=2 train_seq.py config/train_toy_seq.py
+"""
+
+import os
+import time
+import math
+from contextlib import nullcontext
+
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.distributed import init_process_group, destroy_process_group
+
+from model import GPTConfig, GPT, document_block_mask
+from seqdata import Sequences, load_meta, make_plan, collate, n_targets
+
+# -----------------------------------------------------------------------------
+# default config values
+# I/O
+out_dir = 'out-seq'
+log_interval = 10 # optimizer steps
+eval_interval = 0 # optimizer steps between evaluations; 0 = at the end of every epoch
+eval_train_seqs = 5000 # training sequences for the train loss estimate (0 = skip)
+eval_val_seqs = 0 # validation sequences to evaluate (0 = all)
+always_save_checkpoint = False # if False, ckpt.pt is only written when val loss improves
+init_from = 'scratch' # 'scratch' or 'resume'
+# wandb logging
+wandb_log = False
+wandb_project = 'seq'
+wandb_run_name = 'gpt'
+# data
+dataset = 'toy_seq'
+batch_mode = 'pack' # 'pack', 'bucket' or 'pad'
+batch_size = 16 # rows per micro-batch (pack: each row holds several sequences)
+gradient_accumulation_steps = 4
+block_size = 2048 # longest sequence (in next-token targets); longer ones are cut
+bucket_round = 128 # bucket: pad batches to a multiple of this (fewer shapes to compile)
+bucket_pool = 64 # bucket: sort by length within random pools of this many batches
+pack_pool = 4096 # pack: sequences per packing pool
+# model
+n_layer = 8
+n_head = 8
+n_embd = 512
+dropout = 0.0 # in 'pack' mode, dropout is not applied to attention probabilities
+bias = False
+# adamw optimizer
+learning_rate = 3e-4
+max_epochs = 10
+weight_decay = 1e-1
+beta1 = 0.9
+beta2 = 0.95
+grad_clip = 1.0
+# learning rate decay settings (cosine over all epochs, with warmup)
+decay_lr = True
+warmup_iters = 200
+min_lr = 3e-5
+# DDP settings
+backend = 'nccl'
+# system
+device = 'cuda'
+dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16'
+compile = True
+seed = 1337
+# -----------------------------------------------------------------------------
+config_keys = [k for k,v in globals().items() if not k.startswith('_') and isinstance(v, (int, float, bool, str))]
+exec(open('configurator.py').read()) # overrides from command line or config file
+config = {k: globals()[k] for k in config_keys}
+# -----------------------------------------------------------------------------
+
+ddp = int(os.environ.get('RANK', -1)) != -1
+if ddp:
+    init_process_group(backend=backend)
+    ddp_rank = int(os.environ['RANK'])
+    ddp_local_rank = int(os.environ['LOCAL_RANK'])
+    ddp_world_size = int(os.environ['WORLD_SIZE'])
+    device = f'cuda:{ddp_local_rank}'
+    torch.cuda.set_device(device)
+    master_process = ddp_rank == 0
+    assert gradient_accumulation_steps % ddp_world_size == 0
+    gradient_accumulation_steps //= ddp_world_size
+else:
+    master_process = True
+    ddp_rank, ddp_world_size = 0, 1
+
+if master_process:
+    os.makedirs(out_dir, exist_ok=True)
+torch.manual_seed(seed + ddp_rank)
+torch.backends.cuda.matmul.allow_tf32 = True
+torch.backends.cudnn.allow_tf32 = True
+device_type = 'cuda' if 'cuda' in device else 'cpu'
+ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
+ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
+if batch_mode == 'bucket' and compile:
+    torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit,
+                                                4 * (block_size // bucket_round + 1))
+
+# data
+data_dir = os.path.join('data', dataset)
+meta = load_meta(data_dir)
+train_data = Sequences(data_dir, 'train')
+val_data = Sequences(data_dir, 'val')
+tok_per_epoch = int(n_targets(train_data.lengths, block_size).sum())
+cut = int((train_data.lengths > block_size + 1).sum())
+if master_process:
+    print(f"train: {len(train_data):,} sequences, {tok_per_epoch:,} target tokens per epoch "
+          f"(mean {tok_per_epoch / len(train_data):.0f}); {cut:,} sequences cut to block_size + 1 = {block_size + 1}")
+    print(f"val: {len(val_data):,} sequences")
+
+def to_device(a):
+    if a is None:
+        return None
+    t = torch.from_numpy(a)
+    if device_type == 'cuda':
+        return t.pin_memory().to(device, non_blocking=True)
+    return t.to(device)
+
+def batches(seqs, plan, mode):
+    """Yield (X, Y, pos, block_mask, n_target_tokens) on the device."""
+    for b in plan:
+        X, Y, P, D = collate(seqs, b, mode, batch_size, block_size, bucket_round)
+        n = int((Y >= 0).sum())
+        X, Y, P, D = map(to_device, (X, Y, P, D))
+        yield X, Y, P, (document_block_mask(D) if D is not None else None), n
+
+def epoch_plan(epoch):
+    """This rank's micro-batches for one epoch, a whole number of optimizer steps."""
+    rng = np.random.default_rng(seed + epoch)   # same on every rank, then split
+    plan = make_plan(batch_mode, train_data.lengths, batch_size, block_size, rng,
+                     bucket_pool=bucket_pool, pack_pool=pack_pool)
+    per_step = gradient_accumulation_steps * ddp_world_size
+    plan = plan[:len(plan) // per_step * per_step]
+    return plan[ddp_rank::ddp_world_size]
+
+# init
+iter_num = 0
+epoch = 0
+best_val_loss = 1e9
+model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
+                  bias=bias, vocab_size=meta['vocab_size'], dropout=dropout)
+if init_from == 'scratch':
+    model = GPT(GPTConfig(**model_args))
+elif init_from == 'resume':
+    print(f"Resuming training from {out_dir}")
+    checkpoint = torch.load(os.path.join(out_dir, 'ckpt.pt'), map_location=device)
+    for k in ['n_layer', 'n_head', 'n_embd', 'block_size', 'bias', 'vocab_size']:
+        model_args[k] = checkpoint['model_args'][k]
+    model = GPT(GPTConfig(**model_args))
+    state_dict = {k.removeprefix('_orig_mod.'): v for k, v in checkpoint['model'].items()}
+    model.load_state_dict(state_dict)
+    iter_num = checkpoint['iter_num']
+    epoch = checkpoint['epoch'] + 1
+    best_val_loss = checkpoint['best_val_loss']
+else:
+    raise ValueError(f"init_from must be 'scratch' or 'resume', not {init_from!r}")
+model.to(device)
+scaler = torch.amp.GradScaler(device_type, enabled=(dtype == 'float16'))
+optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type)
+if init_from == 'resume':
+    optimizer.load_state_dict(checkpoint['optimizer'])
+checkpoint = None
+
+if compile:
+    print("compiling the model... (takes a ~minute)")
+    model = torch.compile(model, dynamic=False)
+if ddp:
+    model = DDP(model, device_ids=[ddp_local_rank])
+raw_model = model.module if ddp else model
+
+# iterations per epoch (from epoch 0's plan; later epochs differ by a few at most)
+iters_per_epoch = len(epoch_plan(0)) // gradient_accumulation_steps
+max_iters = max_epochs * iters_per_epoch
+if master_process:
+    print(f"batch_mode {batch_mode}: {iters_per_epoch:,} optimizer steps per epoch, {max_iters:,} in all")
+
+@torch.no_grad()
+def evaluate(seqs, n_max):
+    """Token-weighted mean loss over the first n_max sequences (0 = all)."""
+    model.eval()
+    lengths = seqs.lengths if not n_max else seqs.lengths[:n_max]
+    plan = make_plan(batch_mode, lengths, batch_size, block_size, np.random.default_rng(0),
+                     shuffle=False, bucket_pool=bucket_pool, pack_pool=pack_pool)
+    total = torch.zeros((), device=device, dtype=torch.float64)
+    count = 0
+    for X, Y, P, M, n in batches(seqs, plan, batch_mode):
+        with ctx:
+            _, loss = model(X, Y, pos=P, block_mask=M, reduction='sum')
+        total += loss.double()
+        count += n
+    model.train()
+    return total.item() / max(count, 1)
+
+def get_lr(it):
+    if it < warmup_iters:
+        return learning_rate * (it + 1) / (warmup_iters + 1)
+    if it > max_iters:
+        return min_lr
+    decay_ratio = (it - warmup_iters) / max(1, max_iters - warmup_iters)
+    coeff = 0.5 * (1.0 + math.cos(math.pi * min(1.0, decay_ratio)))
+    return min_lr + coeff * (learning_rate - min_lr)
+
+def eval_and_checkpoint():
+    global best_val_loss
+    if not master_process:
+        return
+    t = time.time()
+    train_loss = evaluate(train_data, eval_train_seqs) if eval_train_seqs else float('nan')
+    val_loss = evaluate(val_data, eval_val_seqs)
+    print(f"epoch {epoch} step {iter_num}: train loss {train_loss:.4f}, val loss {val_loss:.4f} "
+          f"({time.time() - t:.0f}s)")
+    if wandb_log:
+        wandb.log({"iter": iter_num, "epoch": epoch, "train/loss": train_loss, "val/loss": val_loss})
+    with open(os.path.join(out_dir, 'log.csv'), 'a') as f:
+        f.write(f"{epoch},{iter_num},{train_loss:.6f},{val_loss:.6f}\n")
+    if val_loss < best_val_loss or always_save_checkpoint:
+        best_val_loss = min(best_val_loss, val_loss)
+        checkpoint = {
+            'model': raw_model.state_dict(),
+            'optimizer': optimizer.state_dict(),
+            'model_args': model_args,
+            'iter_num': iter_num,
+            'epoch': epoch,
+            'best_val_loss': best_val_loss,
+            'val_loss': val_loss,
+            'config': config,
+            'meta': meta,
+        }
+        print(f"saving checkpoint to {out_dir}")
+        torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
+
+if wandb_log and master_process:
+    import wandb
+    wandb.init(project=wandb_project, name=wandb_run_name, config=config)
+
+# training loop
+while epoch < max_epochs:
+    plan = epoch_plan(epoch)
+    it = batches(train_data, plan, batch_mode)
+    t0 = time.time()
+    tokens_since_log = 0
+    for step in range(len(plan) // gradient_accumulation_steps):
+        lr = get_lr(iter_num) if decay_lr else learning_rate
+        for param_group in optimizer.param_groups:
+            param_group['lr'] = lr
+        micro = [next(it) for _ in range(gradient_accumulation_steps)]
+        # every target token in the step (all ranks) gets the same weight
+        n_local = sum(m[4] for m in micro)
+        n_step = n_local
+        if ddp:  # (a sync point; single-GPU runs avoid it)
+            n_t = torch.tensor(n_local, device=device, dtype=torch.float64)
+            dist.all_reduce(n_t)
+            n_step = n_t.item()
+        # DDP averages gradients over ranks, so scale by world size to get a plain sum
+        scale = ddp_world_size / max(n_step, 1)
+        loss_sum = torch.zeros((), device=device)
+        for micro_step, (X, Y, P, M, n) in enumerate(micro):
+            if ddp:
+                model.require_backward_grad_sync = (micro_step == gradient_accumulation_steps - 1)
+            with ctx:
+                _, loss = model(X, Y, pos=P, block_mask=M, reduction='sum')
+            scaler.scale(loss * scale).backward()
+            loss_sum += loss.detach().float()
+            tokens_since_log += n
+        if grad_clip != 0.0:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad(set_to_none=True)
+        iter_num += 1
+
+        if iter_num % log_interval == 0 and master_process:
+            lossf = loss_sum.item() / max(n_local, 1)  # this step, this rank's micro-batches
+            dt = time.time() - t0
+            print(f"epoch {epoch} iter {iter_num}: loss {lossf:.4f}, lr {lr:.2e}, "
+                  f"{tokens_since_log * ddp_world_size / dt:,.0f} target tokens/s")
+            if wandb_log:
+                wandb.log({"iter": iter_num, "train/step_loss": lossf, "lr": lr})
+            t0, tokens_since_log = time.time(), 0
+        if eval_interval and iter_num % eval_interval == 0:
+            eval_and_checkpoint()
+    if not eval_interval:
+        eval_and_checkpoint()
+    epoch += 1
+
+if ddp:
+    destroy_process_group()
