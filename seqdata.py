@@ -9,8 +9,8 @@ Storage, per split, next to a meta.pkl:
 meta.pkl: dict with vocab_size, dtype ('uint16' or 'uint32'), and optionally bos_id, eos_id.
 
 Packing puts whole sequences into rows of block_size; attention is restricted to each
-sequence (FlexAttention document mask) and positions restart at 0 for each sequence, so
-the model computes exactly what it would see with one sequence per row.
+sequence via cumulative lengths (cu_seqlens) and positions restart at 0 for each sequence,
+so the model computes exactly what it would see with one sequence per row.
 A sequence longer than block_size + 1 tokens is cut to its first block_size + 1 tokens.
 Targets are -1 where nothing is predicted (padding).
 """
@@ -142,22 +142,27 @@ def plan_pack(lengths, batch_size, block_size, rng, pool=4096, shuffle=True):
 
 def collate(seqs, batch, batch_size, block_size):
     """
-    Build numpy arrays (X, Y, P, D) for one packed batch of shape (batch_size, block_size).
+    Build numpy arrays (X, Y, P, cu_seqlens) for one packed batch of shape (batch_size, block_size).
     Missing rows are left empty so shapes stay constant for torch.compile.
-    P holds per-sequence positions (restarting at 0); D holds sequence ids for the attention mask.
+    P holds per-sequence positions (restarting at 0); cu_seqlens (int32) holds cumulative
+    segment lengths across the flattened batch [0, ..., batch_size * block_size].
     """
     X = np.zeros((batch_size, block_size), dtype=np.int64)
     Y = np.full((batch_size, block_size), -1, dtype=np.int64)
     P = np.zeros((batch_size, block_size), dtype=np.int64)
-    D = np.empty((batch_size, block_size), dtype=np.int64)
+    cu = [0]
+    offset = 0
     for r in range(batch_size):
         c = 0
-        for d, i in enumerate(batch[r] if r < len(batch) else []):
+        for i in (batch[r] if r < len(batch) else ()):
             s = seqs.get(i, block_size + 1)
             n = len(s) - 1
             X[r, c:c + n], Y[r, c:c + n] = s[:-1], s[1:]
             P[r, c:c + n] = np.arange(n)
-            D[r, c:c + n] = d
             c += n
-        D[r, c:] = -1 - np.arange(block_size - c)   # each padding position is its own "sequence"
-    return X, Y, P, D
+            offset += n
+            cu.append(offset)
+        if c < block_size:  # isolate trailing padding / empty row in its own segment
+            offset += block_size - c
+            cu.append(offset)
+    return X, Y, P, np.asarray(cu, dtype=np.int32)

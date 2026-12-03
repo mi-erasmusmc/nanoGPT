@@ -5,8 +5,8 @@ what differs is the data:
 
 - every sequence is seen whole once per epoch (train.py takes random windows of one
   long token stream);
-- whole sequences are packed into rows with a document attention mask, so no compute goes
-  to padding and rows stay a fixed shape for torch.compile;
+- whole sequences are packed into rows with varlen FlashAttention-2 (cu_seqlens), so no
+  compute goes to padding and rows stay a fixed shape for torch.compile;
 - the loss is averaged over all target tokens in the optimizer step, so every token has
   the same weight however full each micro-batch is;
 - validation loss is computed over the whole validation split, weighted by tokens.
@@ -28,7 +28,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.distributed import init_process_group, destroy_process_group
 
-from model import GPTConfig, GPT, document_block_mask
+from model import GPTConfig, GPT
 from seqdata import Sequences, load_meta, plan_pack, collate, n_targets
 
 # -----------------------------------------------------------------------------
@@ -55,7 +55,7 @@ pack_pool = 4096 # sequences per packing pool
 n_layer = 8
 n_head = 8
 n_embd = 512
-dropout = 0.0 # attention-probability dropout is not applied on CUDA (FlexAttention)
+dropout = 0.0 # attention-probability dropout is not applied on CUDA fp16/bf16 (varlen_attn)
 bias = False
 # adamw optimizer
 learning_rate = 3e-4
@@ -161,12 +161,14 @@ def to_device(a):
     return t.to(device)
 
 def batches(seqs, plan):
-    """Yield (X, Y, pos, block_mask, n_target_tokens) on the device."""
+    """Yield (X, Y, pos, cu_seqlens, n_target_tokens) on the device."""
     for b in plan:
-        X, Y, P, D = collate(seqs, b, batch_size, block_size)
+        X, Y, P, cu = collate(seqs, b, batch_size, block_size)
         n = int((Y >= 0).sum())
-        X, Y, P, D = map(to_device, (X, Y, P, D))
-        yield X, Y, P, document_block_mask(D), n
+        X, Y, P, cu = map(to_device, (X, Y, P, cu))
+        if compile:
+            torch._dynamo.mark_dynamic(cu, 0)
+        yield X, Y, P, cu, n
 
 def epoch_plan(epoch):
     """This rank's micro-batches for one epoch, a whole number of optimizer steps."""
@@ -191,7 +193,7 @@ checkpoint = None
 
 if compile:
     print("compiling the model... (takes a ~minute)")
-    model = torch.compile(model, dynamic=False)
+    model = torch.compile(model)
 if ddp:
     model = DDP(model, device_ids=[ddp_local_rank] if device_type == 'cuda' else None)
 raw_model = model.module if ddp else model
@@ -211,9 +213,9 @@ def evaluate(seqs, n_max):
                      pool=pack_pool, shuffle=False)
     plan = plan[ddp_rank::ddp_world_size]
     stats = torch.zeros(2, device=device, dtype=torch.float64)
-    for X, Y, P, M, n in batches(seqs, plan):
+    for X, Y, P, cu, n in batches(seqs, plan):
         with ctx:
-            _, loss = raw_model(X, Y, pos=P, block_mask=M, reduction='sum')
+            _, loss = raw_model(X, Y, pos=P, cu_seqlens=cu, reduction='sum')
         stats[0] += loss.double()
         stats[1] += n
     if ddp:
@@ -303,11 +305,11 @@ while epoch < max_epochs:
         # DDP averages gradients over ranks, so scale by world size to get a plain sum
         scale = ddp_world_size / max(n_step, 1)
         loss_sum = torch.zeros((), device=device)
-        for micro_step, (X, Y, P, M, n) in enumerate(batches(train_data, step_plan)):
+        for micro_step, (X, Y, P, cu, n) in enumerate(batches(train_data, step_plan)):
             if ddp:
                 model.require_backward_grad_sync = (micro_step == gradient_accumulation_steps - 1)
             with ctx:
-                _, loss = model(X, Y, pos=P, block_mask=M, reduction='sum')
+                _, loss = model(X, Y, pos=P, cu_seqlens=cu, reduction='sum')
             scaler.scale(loss * scale).backward()
             loss_sum += loss.detach().float()
             tokens_since_log += n

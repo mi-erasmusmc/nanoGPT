@@ -7,8 +7,8 @@ The model and optimizer are nanoGPT's; the additions are about not wasting compu
 | file | what it does |
 |---|---|
 | `seqdata.py` | dataset format (`{split}.bin` + `{split}_offsets.npy` + `meta.pkl`) and sequence packing |
-| `train_seq.py` | trains on whole sequences per epoch; packs sequences with a document attention mask; token-weighted loss |
-| `model.py` | `forward(..., pos=, block_mask=, reduction=)` for packed rows; `generate_fast()`: batched KV-cache sampler |
+| `train_seq.py` | trains on whole sequences per epoch; packs sequences with FlashAttention-2 `varlen_attn`; token-weighted loss |
+| `model.py` | `forward(..., pos=, cu_seqlens=, reduction=)` for packed rows; `generate_fast()`: batched KV-cache sampler |
 | `sample_seq.py` | sample many sequences with `generate_fast()` |
 | `export_hf.py` | checkpoint → Hugging Face GPT-2 folder, with a logit check |
 | `sample_vllm.py` | sample with vLLM from that folder (fastest) |
@@ -21,11 +21,11 @@ The model and optimizer are nanoGPT's; the additions are about not wasting compu
 
 **Training.** If most sequences are much shorter than the longest, padding every sequence
 to `block_size` spends most of the compute on padding. Instead, `train_seq.py` packs
-several whole sequences into each row of length `block_size`: a FlexAttention document mask
-keeps attention within each sequence and positions restart at 0 for each sequence, so the
-model computes exactly what it would with one sequence per row (`tests/test_seq.py`
-checks that the summed loss is identical). Almost every slot is a real token, and rows have
-a fixed shape, so `torch.compile` compiles once.
+several whole sequences into each row of length `block_size`: PyTorch's native
+FlashAttention-2 `varlen_attn` (`cu_seqlens`) keeps attention within each sequence and
+positions restart at 0 for each sequence, so the model computes exactly what it would
+with one sequence per row (`tests/test_seq.py` checks that the summed loss is identical).
+Almost every slot is a real token, and rows have a fixed shape, so `torch.compile` compiles once.
 
 The loss is summed and divided by the number of target tokens in the whole optimizer step
 (across all micro-batches and DDP ranks), so every target token has the same weight however
@@ -42,7 +42,8 @@ tokens below 3e-8, which biases the rare tail when millions of tokens are genera
 
 ## Usage
 
-Requires PyTorch ≥ 2.5 for CUDA packing (FlexAttention). `export_hf.py` needs `transformers`;
+Requires PyTorch ≥ 2.10 for native CUDA `varlen_attn` (older PyTorch, `float32`, and CPU
+fall back to masked SDPA). `export_hf.py` needs `transformers`;
 `sample_vllm.py` needs `vllm` (easiest in a separate virtual environment since vLLM pins its own PyTorch).
 
 ```
@@ -69,8 +70,8 @@ Notes:
 - `batch_size` counts packed rows. Each row holds `block_size / mean length` sequences
   on average, so use fewer rows (or less accumulation) than with one-sequence-per-row
   batching for the same number of sequences per step.
-- On CUDA, attention-probability dropout is not applied (FlexAttention has none);
-  residual and embedding dropout are.
+- On CUDA `bfloat16`/`float16`, attention-probability dropout is not applied (`varlen_attn`
+  has none); residual and embedding dropout are.
 - Samples are written in the dataset format (including `meta.pkl`); read them with
   `seqs = seqdata.Sequences(out_dir, 'samples'); seqs[0]`.
 

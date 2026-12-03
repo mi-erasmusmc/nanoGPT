@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-from model import GPT, GPTConfig, document_block_mask  # noqa: E402
+from model import GPT, GPTConfig  # noqa: E402
 import seqdata  # noqa: E402
 
 DEV = 'cuda'
@@ -35,27 +35,34 @@ class FakeSeqs:
 
 
 def test_pack_matches_one_sequence_at_a_time():
-    """Packed rows give the same summed loss as running each sequence alone (CUDA and CPU)."""
-    for T, bias, dev in ((128, False, DEV), (100, True, DEV), (64, False, 'cpu')):
+    """Packed rows give the same summed loss as running each sequence alone (CUDA bf16 varlen_attn, fp32, CPU)."""
+    cases = (
+        (128, False, DEV, torch.bfloat16),
+        (100, True, DEV, torch.bfloat16),
+        (128, False, DEV, torch.float32),
+        (64, False, 'cpu', torch.float32),
+    )
+    for T, bias, dev, dt in cases:
         rng = np.random.default_rng(0)
         seqs = [rng.integers(0, 97, size=n) for n in (5, 40, 17, T + 1, 300, 2, 64, 90, 33)]
         data = FakeSeqs(seqs)
         m = small_model(T, bias=bias).to(dev)
-        ref = sum(
-            m(torch.tensor(s[:T + 1], device=dev)[None, :-1],
-              torch.tensor(s[:T + 1], device=dev)[None, 1:], reduction='sum')[1].item()
-            for s in seqs
-        )
-        plan = seqdata.plan_pack(data.lengths, 4, T, rng)
-        tot = 0.0
-        for b in plan:
-            X, Y, P, D = (torch.from_numpy(a).to(dev) for a in seqdata.collate(data, b, 4, T))
-            M = document_block_mask(D)
-            with torch.no_grad():
-                _, loss = m(X, Y, pos=P, block_mask=M, reduction='sum')
-            tot += loss.item()
-        assert abs(tot - ref) < 1e-3 * abs(ref), (T, bias, dev, tot, ref)
-        print(f"  T={T} bias={bias} {dev}: summed loss {tot:.4f} = one at a time {ref:.4f}")
+        ac = torch.amp.autocast(device_type=dev, dtype=dt, enabled=(dt != torch.float32))
+        with torch.no_grad(), ac:
+            ref = sum(
+                m(torch.tensor(s[:T + 1], device=dev)[None, :-1],
+                  torch.tensor(s[:T + 1], device=dev)[None, 1:], reduction='sum')[1].item()
+                for s in seqs
+            )
+            plan = seqdata.plan_pack(data.lengths, 4, T, rng)
+            tot = 0.0
+            for b in plan:
+                X, Y, P, cu = (torch.from_numpy(a).to(dev) for a in seqdata.collate(data, b, 4, T))
+                _, loss = m(X, Y, pos=P, cu_seqlens=cu, reduction='sum')
+                tot += loss.item()
+        tol = 1e-3 if dt == torch.bfloat16 else 1e-4
+        assert abs(tot - ref) < tol * abs(ref), (T, bias, dev, dt, tot, ref)
+        print(f"  T={T} bias={bias} {dev}/{str(dt).split('.')[1]}: summed loss {tot:.4f} = one at a time {ref:.4f}")
 
 
 def test_pack_plan_uses_every_sequence_once():

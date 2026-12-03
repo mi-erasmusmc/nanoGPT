@@ -15,38 +15,19 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
-try:  # FlexAttention (PyTorch >= 2.5): attention restricted to each packed sequence
-    from torch.nn.attention.flex_attention import flex_attention, create_block_mask
-    _block_mask_kw = dict(_compile=True) if '_compile' in inspect.signature(create_block_mask).parameters else {}
+try:  # PyTorch >= 2.10: native FlashAttention-2 variable-length attention for packed rows
+    from torch.nn.attention.varlen import varlen_attn
 except ImportError:
-    flex_attention = create_block_mask = None
-    _block_mask_kw = {}
-_flex_compiled = None
+    varlen_attn = None
 
-def _get_flex_attention():
-    global _flex_compiled
-    if torch.compiler.is_compiling():
-        return flex_attention
-    if _flex_compiled is None:
-        # eager flex_attention is slow and memory hungry; compile lazily on first CUDA call
-        _flex_compiled = torch.compile(flex_attention, dynamic=False)
-    return _flex_compiled
-
-def document_block_mask(doc_ids):
-    """
-    Attention mask for packed rows: position q may attend to position kv only if both
-    belong to the same sequence (doc_ids[b, q] == doc_ids[b, kv]) and kv <= q.
-    doc_ids: (B, T) integer tensor; give each padding position its own id.
-    Returns a FlexAttention BlockMask on CUDA, or a boolean (B, 1, T, T) mask on CPU.
-    """
-    B, T = doc_ids.shape
-    if doc_ids.device.type != 'cuda':
-        q = torch.arange(T, device=doc_ids.device)
-        return ((doc_ids[:, :, None] == doc_ids[:, None, :]) & (q[:, None] >= q[None, :]))[:, None]
-    assert create_block_mask is not None, "packing needs FlexAttention (PyTorch >= 2.5)"
-    def mask_mod(b, h, q, kv):
-        return (doc_ids[b, q] == doc_ids[b, kv]) & (q >= kv)
-    return create_block_mask(mask_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=doc_ids.device, **_block_mask_kw)
+def _cu_seqlens_mask(cu_seqlens, B, T):
+    """Boolean causal document mask (B, 1, T, T) from cumulative lengths (float32 / CPU fallback)."""
+    lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+    doc_ids = torch.repeat_interleave(
+        torch.arange(len(lengths), device=cu_seqlens.device), lengths, output_size=B * T
+    ).view(B, T)
+    q = torch.arange(T, device=cu_seqlens.device)
+    return ((doc_ids[:, :, None] == doc_ids[:, None, :]) & (q[:, None] >= q[None, :]))[:, None]
 
 class LayerNorm(nn.Module):
     """ LayerNorm but with an optional bias. PyTorch doesn't support simply bias=False """
@@ -82,33 +63,36 @@ class CausalSelfAttention(nn.Module):
             self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
                                         .view(1, 1, config.block_size, config.block_size))
 
-    def forward(self, x, block_mask=None):
+    def forward(self, x, cu_seqlens=None, attn_mask=None):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
 
-        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
+        # calculate query, key, values for all heads in batch
         q, k, v  = self.c_attn(x).split(self.n_embd, dim=2)
-        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-
-        # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
-        if block_mask is not None:
-            if isinstance(block_mask, torch.Tensor):
-                y = F.scaled_dot_product_attention(q, k, v, attn_mask=block_mask, dropout_p=self.dropout if self.training else 0)
-            else:
-                # packed rows on CUDA: causal attention within each sequence only (no attention dropout)
-                y = _get_flex_attention()(q, k, v, block_mask=block_mask)
-        elif self.flash:
-            # efficient attention using Flash Attention CUDA kernels
-            y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=self.dropout if self.training else 0, is_causal=True)
+        if cu_seqlens is not None:
+            # packed rows on CUDA (fp16/bf16): native FlashAttention-2 varlen (no attention dropout)
+            q = q.view(B * T, self.n_head, C // self.n_head)
+            k = k.view(B * T, self.n_head, C // self.n_head)
+            v = v.view(B * T, self.n_head, C // self.n_head)
+            y = varlen_attn(q, k, v, cu_seqlens, cu_seqlens, T, T, window_size=(-1, 0)).view(B, T, C)
         else:
-            # manual implementation of attention
-            att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-            att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
-            att = F.softmax(att, dim=-1)
-            att = self.attn_dropout(att)
-            y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
-        y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
+            k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+            q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+            v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+
+            # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
+            if attn_mask is not None:
+                y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=self.dropout if self.training else 0)
+            elif self.flash:
+                # efficient attention using Flash Attention CUDA kernels
+                y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=self.dropout if self.training else 0, is_causal=True)
+            else:
+                # manual implementation of attention
+                att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+                att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
+                att = F.softmax(att, dim=-1)
+                att = self.attn_dropout(att)
+                y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
+            y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 
         # output projection
         y = self.resid_dropout(self.c_proj(y))
@@ -139,8 +123,8 @@ class Block(nn.Module):
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
         self.mlp = MLP(config)
 
-    def forward(self, x, block_mask=None):
-        x = x + self.attn(self.ln_1(x), block_mask)
+    def forward(self, x, cu_seqlens=None, attn_mask=None):
+        x = x + self.attn(self.ln_1(x), cu_seqlens, attn_mask)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -206,12 +190,14 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx, targets=None, pos=None, block_mask=None, reduction='mean'):
+    def forward(self, idx, targets=None, pos=None, cu_seqlens=None, reduction='mean'):
         """
         idx, targets: (b, t); targets == -1 are ignored.
         pos: optional (b, t) position of each token within its own sequence (packed rows,
              positions restart at 0 for every sequence); default 0..t-1 for every row.
-        block_mask: optional FlexAttention mask from document_block_mask() (packed rows).
+        cu_seqlens: optional 1-D int32 tensor of cumulative sequence lengths in [0, b * t]
+             for packed rows (uses native FlashAttention-2 varlen_attn on CUDA fp16/bf16,
+             with a boolean SDPA mask fallback on float32/CPU).
         reduction: 'mean' (default) or 'sum' of the per-token losses. 'sum' lets the caller
              divide by the number of target tokens in the whole optimizer step, so every
              token gets the same weight however the micro-batches are filled.
@@ -226,8 +212,20 @@ class GPT(nn.Module):
         tok_emb = self.transformer.wte(idx) # token embeddings of shape (b, t, n_embd)
         pos_emb = self.transformer.wpe(pos) # position embeddings of shape (t, n_embd) or (b, t, n_embd)
         x = self.transformer.drop(tok_emb + pos_emb)
+        cu, attn_mask = None, None
+        if cu_seqlens is not None:
+            use_varlen = (
+                varlen_attn is not None and device.type == 'cuda' and (
+                    (torch.is_autocast_enabled('cuda') and torch.get_autocast_dtype('cuda') in (torch.float16, torch.bfloat16))
+                    or tok_emb.dtype in (torch.float16, torch.bfloat16)
+                )
+            )
+            if use_varlen:
+                cu = cu_seqlens
+            else:
+                attn_mask = _cu_seqlens_mask(cu_seqlens, b, t)
         for block in self.transformer.h:
-            x = block(x, block_mask)
+            x = block(x, cu, attn_mask)
         x = self.transformer.ln_f(x)
 
         if targets is not None:
