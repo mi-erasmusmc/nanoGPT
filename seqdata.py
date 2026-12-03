@@ -30,16 +30,32 @@ def load_meta(data_dir):
         return pickle.load(f)
 
 
+def save_meta(data_dir, meta):
+    with open(os.path.join(data_dir, 'meta.pkl'), 'wb') as f:
+        pickle.dump(meta, f)
+
+
 def write_split(data_dir, split, seqs, vocab_size):
     """Write a list of 1-D integer arrays as {split}.bin and {split}_offsets.npy."""
+    assert vocab_size > 0, f"vocab_size must be positive, got {vocab_size}"
     dtype = np.uint16 if vocab_size <= 2**16 else np.uint32
     lengths = np.array([len(s) for s in seqs], dtype=np.int64)
     offsets = np.zeros(len(seqs) + 1, dtype=np.int64)
     np.cumsum(lengths, out=offsets[1:])
-    arr = np.memmap(os.path.join(data_dir, f'{split}.bin'), dtype=dtype, mode='w+', shape=(int(offsets[-1]),))
-    for s, o in zip(seqs, offsets[:-1]):
-        arr[o:o + len(s)] = s
-    arr.flush()
+    bin_path = os.path.join(data_dir, f'{split}.bin')
+    total = int(offsets[-1])
+    if total == 0:
+        open(bin_path, 'wb').close()
+    else:
+        arr = np.memmap(bin_path, dtype=dtype, mode='w+', shape=(total,))
+        for s, o in zip(seqs, offsets[:-1]):
+            if len(s) == 0:
+                continue
+            a = np.asarray(s)
+            if int(a.min()) < 0 or int(a.max()) >= vocab_size:
+                raise ValueError(f"token id out of range [0, {vocab_size - 1}]")
+            arr[o:o + len(a)] = a
+        arr.flush()
     np.save(os.path.join(data_dir, f'{split}_offsets.npy'), offsets)
     return dtype
 
@@ -58,7 +74,10 @@ class Sequences:
     @property
     def tokens(self):
         if self._tokens is None:
-            self._tokens = np.memmap(self.path, dtype=self.dtype, mode='r')
+            if int(self.offsets[-1]) == 0:
+                self._tokens = np.empty(0, dtype=self.dtype)
+            else:
+                self._tokens = np.memmap(self.path, dtype=self.dtype, mode='r')
         return self._tokens
 
     def __len__(self):
@@ -74,7 +93,7 @@ class Sequences:
 
 def n_targets(lengths, block_size):
     """Next-token targets each sequence contributes (after cutting to block_size + 1)."""
-    return np.minimum(lengths, block_size + 1) - 1
+    return np.maximum(0, np.minimum(lengths, block_size + 1) - 1)
 
 
 def plan_pad(lengths, batch_size, rng, shuffle=True):

@@ -24,6 +24,10 @@ from model import GPT, GPTConfig
 
 ckpt, out, tol = 'out/ckpt.pt', '', 1e-3
 for arg in sys.argv[1:]:
+    if arg in ('-h', '--help'):
+        raise SystemExit(__doc__)
+    if '=' not in arg:
+        raise SystemExit(f"expected --key=value, got {arg}\n{__doc__}")
     k, v = arg.lstrip('-').split('=', 1)
     if k == 'ckpt':
         ckpt = v

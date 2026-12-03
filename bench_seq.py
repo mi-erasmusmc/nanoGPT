@@ -58,7 +58,7 @@ meta = load_meta(data_dir)
 data = Sequences(data_dir, 'train')
 val = Sequences(data_dir, 'val')
 mean_n = n_targets(data.lengths, block_size).mean()
-ctx = torch.amp.autocast(device_type='cuda', dtype={'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype])
+ctx = torch.amp.autocast(device_type='cuda', dtype={'bfloat16': torch.bfloat16, 'float16': torch.float16, 'float32': torch.float32}[dtype], enabled=(dtype != 'float32'))
 print(f"{torch.cuda.get_device_name()}, torch {torch.__version__}; {dataset}: mean {mean_n:.0f} targets per "
       f"sequence, {mean_n / block_size:.1%} of a padded row")
 
@@ -117,7 +117,13 @@ def bench_train(variant):
     B = next((b for b in (64, 48, 32, 24, 16, 12, 8, 6, 4, 2, 1) if b <= max_micro and fits(step, opt, mode, b)), 0)
     assert B, "micro-batch 1 does not fit"
     rng = np.random.default_rng(0)
-    plan = make_plan(mode, data.lengths, B, block_size, rng)[:steps + warmup]
+    plan = make_plan(mode, data.lengths, B, block_size, rng)
+    assert plan, "dataset has no valid sequences"
+    need = steps + warmup
+    if len(plan) < need:
+        plan = (plan * -(-need // len(plan)))[:need]
+    else:
+        plan = plan[:need]
     batches = [collate(data, b, mode, B, block_size, bucket_round) for b in plan]
     seqs_per_batch = np.mean([sum(len(r) for r in b) for b in plan])
     accum = max(1, round(target_seqs / seqs_per_batch))
@@ -153,14 +159,23 @@ def bench_train(variant):
 
 def bench_infer(variant, lens):
     model = new_model(torch.bfloat16 if variant == 'fast16' else torch.float32).eval()
-    t0 = time.perf_counter()
     if variant == 'generate':
+        model.generate(torch.full((1, 1), 1, device=device), 2)  # warm-up
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
         for L in lens:
             model.generate(torch.full((1, 1), 1, device=device), int(L) - 1)
     else:
         g = torch.Generator(device=device).manual_seed(0)
-        per_seq = n_layer * 2 * block_size * n_embd * (2 if variant == 'fast16' else 4)
-        fb = fast_batch or max(1, int(0.8 * torch.cuda.mem_get_info()[0] / per_seq))
+        model.generate_fast(torch.full((1, 1), 1, dtype=torch.long, device=device), 2, generator=g)  # warm-up
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        total_mem = torch.cuda.get_device_properties(0).total_memory
+        cap_mem = mem_frac * total_mem - torch.cuda.memory_reserved()
+        avail = max(0, min(torch.cuda.mem_get_info()[0], cap_mem))
+        per_seq = n_layer * 2 * block_size * n_embd * (2 if variant == 'fast16' else 4) + 24 * meta['vocab_size']
+        fb = fast_batch or max(1, int(0.75 * avail / per_seq))
+        t0 = time.perf_counter()
         for i in range(0, len(lens), fb):
             ls = torch.as_tensor(lens[i:i + fb])
             idx = torch.full((len(ls), 1), 1, dtype=torch.long, device=device)
@@ -175,7 +190,8 @@ def bench_infer(variant, lens):
 for v in [v.strip() for v in train.split(',') if v.strip()]:
     bench_train(v)
 rng = np.random.default_rng(1)
+clipped = np.clip(val.lengths, 2, block_size + 1)
+fast_lens = rng.choice(clipped, fast_n)
+gen_lens = np.quantile(clipped, (np.arange(gen_n) + 0.5) / gen_n).astype(np.int64) if gen_n > 0 else np.empty(0, dtype=np.int64)
 for v in [v.strip() for v in infer.split(',') if v.strip()]:
-    n = gen_n if v == 'generate' else fast_n
-    lens = np.clip(rng.choice(val.lengths, n), 2, block_size + 1)
-    bench_infer(v, lens)
+    bench_infer(v, gen_lens if v == 'generate' else fast_lens)

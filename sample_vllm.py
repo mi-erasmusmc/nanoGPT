@@ -40,7 +40,10 @@ ap.add_argument('--chunk', type=int, default=20000, help='sequences per generate
 ap.add_argument('--check', type=int, default=0, help='compare log-probs with transformers on this many samples')
 ap.add_argument('--bench', default='', help='data dir: time forced-length generation, write nothing')
 ap.add_argument('--bench_n', type=int, default=2000)
+ap.add_argument('--split_name', default='samples', help='output split name (samples.bin / samples_offsets.npy)')
 args = ap.parse_args()
+if not args.bench and args.n > 0 and not args.out:
+    raise SystemExit('--out is required')
 
 # exact float32 attention (see above); the FlashInfer sampler needs nvcc to JIT-compile
 if args.dtype == 'float32':
@@ -101,7 +104,7 @@ if args.check:
     import torch
     from transformers import GPT2LMHeadModel
     gen = llm.generate([prompt] * args.check, sampling(), use_tqdm=False)
-    seqs = [([bos] + list(o.outputs[0].token_ids))[:T] for o in gen]
+    seqs = [([bos] + list(o.outputs[0].token_ids))[:max_new] for o in gen]
     res = llm.generate([{'prompt_token_ids': s} for s in seqs],
                        SamplingParams(max_tokens=1, prompt_logprobs=0, detokenize=False), use_tqdm=False)
     ref = GPT2LMHeadModel.from_pretrained(args.model, dtype=torch.float32).eval()
@@ -111,14 +114,15 @@ if args.check:
             lp = torch.log_softmax(ref(torch.tensor([s])).logits[0].float(), -1)
             diffs += [abs(r.prompt_logprobs[t][s[t]].logprob - lp[t - 1, s[t]].item()) for t in range(1, len(s))]
     diffs.sort()
-    log(f"check ({args.dtype}, {len(seqs)} sequences, {len(diffs):,} tokens): |log-prob difference| "
-        f"max {diffs[-1]:.1e}, p99 {diffs[int(0.99 * (len(diffs) - 1))]:.1e}")
+    if diffs:
+        log(f"check ({args.dtype}, {len(seqs)} sequences, {len(diffs):,} tokens): |log-prob difference| "
+            f"max {diffs[-1]:.1e}, p99 {diffs[int(0.99 * (len(diffs) - 1))]:.1e}")
+    else:
+        log(f"check ({args.dtype}, {len(seqs)} sequences): no non-prompt tokens to compare")
 
 if args.n > 0:
-    if not args.out:
-        raise SystemExit('--out is required')
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from seqdata import write_split
+    from seqdata import write_split, save_meta
     seqs, t0 = [], time.time()
     for c in range(0, args.n, args.chunk):
         m = min(args.chunk, args.n - c)
@@ -130,8 +134,13 @@ if args.n > 0:
         el = time.time() - t0
         log(f"{len(seqs):,}/{args.n:,} sequences, {1000 * el / len(seqs):.2f} ms/sequence")
     os.makedirs(args.out, exist_ok=True)
-    write_split(args.out, 'samples', seqs, meta['vocab_size'])
+    dtype_out = write_split(args.out, args.split_name, seqs, meta['vocab_size'])
+    out_meta = dict(vocab_size=meta['vocab_size'], dtype=np.dtype(dtype_out).name)
+    for k in ('bos_id', 'eos_id', 'pad_id'):
+        if meta.get(k) is not None:
+            out_meta[k] = meta[k]
+    save_meta(args.out, out_meta)
     lens = np.array([len(s) for s in seqs])
     ended = np.mean([s[-1] == eos for s in seqs]) if eos is not None else float('nan')
-    log(f"wrote {args.out}/samples.bin: {len(seqs):,} sequences, mean length {lens.mean():.0f}, "
+    log(f"wrote {args.out}/{args.split_name}.bin: {len(seqs):,} sequences, mean length {lens.mean():.0f}, "
         f"{ended:.1%} ended with EOS")

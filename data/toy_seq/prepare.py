@@ -12,20 +12,26 @@ $ python data/toy_seq/prepare.py                     # 50,000 train / 5,000 val
 $ python data/toy_seq/prepare.py --n_train=200000    # bigger
 """
 import os
-import pickle
 import sys
 
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
-from seqdata import write_split  # noqa: E402
+from seqdata import write_split, save_meta  # noqa: E402
 
 n_train, n_val = 50_000, 5_000
 vocab_size = 4096
 max_len = 8000
 seed = 0
+valid = {'n_train', 'n_val', 'vocab_size', 'max_len', 'seed'}
 for arg in sys.argv[1:]:
-    k, v = arg.lstrip('-').split('=')
+    if arg in ('-h', '--help'):
+        raise SystemExit(__doc__)
+    if '=' not in arg:
+        raise SystemExit(f"expected --key=value, got {arg}\n{__doc__}")
+    k, v = arg.lstrip('-').split('=', 1)
+    if k not in valid:
+        raise SystemExit(f"unknown argument --{k}\n{__doc__}")
     globals()[k] = int(v)
 
 PAD, BOS, EOS = 0, 1, 2
@@ -49,6 +55,5 @@ for split, n in (('train', n_train), ('val', n_val)):
     lens = np.array([len(s) for s in seqs])
     print(f"{split}: {n:,} sequences, {lens.sum():,} tokens, mean length {lens.mean():.0f}, "
           f"median {np.median(lens):.0f}, max {lens.max():,}")
-with open(os.path.join(here, 'meta.pkl'), 'wb') as f:
-    pickle.dump(dict(vocab_size=vocab_size, dtype=np.dtype(dtype).name,
-                     pad_id=PAD, bos_id=BOS, eos_id=EOS), f)
+save_meta(here, dict(vocab_size=vocab_size, dtype=np.dtype(dtype).name,
+                     pad_id=PAD, bos_id=BOS, eos_id=EOS))

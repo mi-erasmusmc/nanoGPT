@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from model import GPTConfig, GPT
-from seqdata import write_split
+from seqdata import write_split, save_meta
 
 # -----------------------------------------------------------------------------
 out_dir = 'out-seq' # folder with ckpt.pt; samples are written here
@@ -42,10 +42,15 @@ model.to(device=device, dtype=ptdtype).eval()
 max_new = max_new_tokens or model.config.block_size
 gen = torch.Generator(device=device).manual_seed(seed)
 if not batch_size:
-    c = model.config
-    per_seq = c.n_layer * 2 * c.block_size * c.n_embd * torch.finfo(ptdtype).bits // 8
-    batch_size = max(1, min(4096, int(0.8 * torch.cuda.mem_get_info()[0] / per_seq)))
-    print(f"batch_size {batch_size} ({per_seq / 2**20:.0f} MiB of KV cache per sequence)")
+    if 'cuda' in device:
+        c = model.config
+        elem = torch.finfo(ptdtype).bits // 8
+        kv_per_seq = c.n_layer * 2 * min(max_new, c.block_size) * c.n_embd * elem
+        per_seq = kv_per_seq + 24 * c.vocab_size  # KV cache + float64 logits/softmax workspace
+        batch_size = max(1, min(4096, int(0.8 * torch.cuda.mem_get_info(device)[0] / per_seq)))
+        print(f"batch_size {batch_size} ({kv_per_seq / 2**20:.0f} MiB of KV cache per sequence)")
+    else:
+        batch_size = max(1, min(num_samples, 32))
 
 seqs, t0 = [], time.time()
 for i in range(0, num_samples, batch_size):
@@ -57,7 +62,9 @@ for i in range(0, num_samples, batch_size):
     print(f"{len(seqs):,}/{num_samples:,} sequences, {1000 * el / len(seqs):.1f} ms/sequence")
 
 lens = np.array([len(s) for s in seqs])
-ended = np.mean([eos is not None and s[-1] == eos for s in seqs])
-write_split(out_dir, split_name, seqs, model.config.vocab_size)
-print(f"wrote {out_dir}/{split_name}.bin: {len(seqs):,} sequences, mean length {lens.mean():.0f}, "
+ended = np.mean([eos is not None and s[-1] == eos for s in seqs]) if len(seqs) else float('nan')
+dtype_out = write_split(out_dir, split_name, seqs, model.config.vocab_size)
+save_meta(out_dir, {**meta, 'vocab_size': model.config.vocab_size, 'dtype': np.dtype(dtype_out).name})
+mean_len = lens.mean() if len(lens) else 0.0
+print(f"wrote {out_dir}/{split_name}.bin: {len(seqs):,} sequences, mean length {mean_len:.0f}, "
       f"{ended:.1%} ended with EOS, {time.time() - t0:.0f}s")

@@ -439,7 +439,7 @@ class GPT(nn.Module):
                 keep = alive.nonzero().squeeze(1)
                 for j, k in enumerate(keep.tolist()):
                     if j != k:
-                        cache[:, :, j].copy_(cache[:, :, k])
+                        cache[:, :, j, :, :t].copy_(cache[:, :, k, :, :t])
                 cache = cache[:, :, :n_alive]
                 rows, tok, alive = rows[keep], tok[keep], alive[keep]
             logits = self._forward_cached(tok[:, None], t, cache)
